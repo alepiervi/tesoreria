@@ -3,10 +3,20 @@ import io
 import json
 import zipfile
 
+import pytest
 from openpyxl import Workbook, load_workbook
 
+from app.integrations import storage
 from app.services import commission_check as cc
 from tests.test_commissions import beta
+
+
+@pytest.fixture(autouse=True)
+def files(monkeypatch):
+    kept = {}
+    monkeypatch.setattr(storage, "put_object", lambda path, data, mime: kept.update({path: data}) or path)
+    monkeypatch.setattr(storage, "get_object", lambda path: kept[path])
+    return kept
 
 
 def xlsx(*rows, first=None):
@@ -54,7 +64,7 @@ def setup(client, h):
 def run(client, h, base, first="2026-11", last="2026-11", masters=(MASTER,), dailies=(DAILY,), **options):
     return client.post(f"{base}/commission-checks", headers=h, data={
         "month_from": first, "month_to": last, "options": json.dumps({"master_months": ["2026-11"], **options})},
-        files=[*(("master", (f"m{i}.xlsx", d)) for i, d in enumerate(masters)), *(("daily", (f"d{i}.xlsx", d)) for i, d in enumerate(dailies))])
+        files=[*(("master", (f"m{i}.{'xlsx' if d[:2] == b'PK' else 'csv'}", d)) for i, d in enumerate(masters)), *(("daily", (f"d{i}.xlsx", d)) for i, d in enumerate(dailies))])
 
 
 def both(gara, table, *months):
@@ -288,3 +298,57 @@ def test_letters_are_drafts_until_confirmed(client, owner, monkeypatch):
     assert run(client, owner, base, tariffs=use).status_code == 200
     nomonth = send(b"%PDF senza mese").json()[0]
     assert client.post(f"/api/commission-tariffs/{nomonth['id']}/confirm", headers=owner).status_code == 400
+
+
+def unified(client, h, check):
+    r = client.get(f"/api/commission-checks/{check['id']}/export", headers=h, params={"what": "rendicontazione"})
+    assert r.status_code == 200, r.text
+    return load_workbook(io.BytesIO(r.content))
+
+
+def test_master_with_structure_column(client, owner):
+    base = f"/api/companies/{beta(client, owner)}"
+    wb = load_workbook(io.BytesIO(MASTER))
+    ws = wb["Dati"]
+    ws.insert_rows(1, 2)  # intestazione non in prima riga
+    ws["F20"].number_format = "0.00"  # cella solo formattata: non deve spostare la colonna
+    ws["C13"] = "=SUM(C4:C12)"
+    ws.auto_filter.ref = "A3:D12"
+    buf = io.BytesIO()
+    wb.save(buf)
+    daily = xlsx(["Customer No.", "Struttura"], [1001, "Alfa Point"], [1002, "ALFA POINT "], [1003, "Beta Shop"], [1005, "Beta Shop"], [1005, "=Gamma"])
+    c = run(client, owner, base, masters=[buf.getvalue()], dailies=[daily]).json()
+    out = unified(client, owner, c)
+    assert out.sheetnames == ["Sheet", "Dati"] and out["Sheet"]["A1"].value == "Copertina"
+    ws = out["Dati"]
+    assert ws["E3"].value == "Struttura" and ws.auto_filter.ref == "A3:E12" and ws["C13"].value == "=SUM(C4:C12)"
+    got = [ws.cell(i, 5).value for i in range(4, 14)]
+    assert got[:7] == ["Alfa Point"] * 4 + ["Beta Shop"] * 2 + ["Non trovata nel Daily"]
+    assert got[7] == got[8] == "Da verificare: Beta Shop / =Gamma" and got[9] is None
+    assert ws["A6"].value == "0001002" and ws["E10"].fill.fgColor.rgb.endswith("FCE4D6")
+
+
+def test_master_unified_from_more_files(client, owner):
+    base = f"/api/companies/{beta(client, owner)}"
+    second = book(L_1=[HEAD[:3], [13, "Base", 30]], F_1=[["Codice cliente", "Nota", "Importo"], [2, "x", 50]])
+    daily = book(F_1=[["Customer no", "Struttura"], [1, "Alfa"], [2, "Beta"]], L_1=[["Customer no", "Struttura"], [2, "Gamma"], [13, "Alfa"]])
+    csv = b"Codice cliente;Importo\n0011;20\n"
+    r = run(client, owner, base, "2026-10", "2026-11", [SERVICE_MASTER, second, csv], [daily], master_months=["2026-10", "2026-11", "2026-11"])
+    assert r.status_code == 200 and "needs_mapping" not in r.json(), r.text
+    out = unified(client, owner, r.json())
+    assert out.sheetnames == ["F_1", "M_1", "L_1", "G_1", "F_11", "Rendicontazione"]
+    rows = lambda s: [list(x) for x in out[s].iter_rows(values_only=True)]  # noqa: E731
+    assert rows("L_1")[0][3:] == ["Struttura", "File di origine"]
+    assert rows("L_1")[3:] == [[2, "Base", 30, "Gamma", "m0.xlsx"], [13, "Base", 30, "Alfa", "m1.xlsx"]]
+    assert rows("F_1")[2][3] == "Beta" and rows("F_11")[1] == [2, "x", 50, "Beta", "m1.xlsx"]
+    assert rows("Rendicontazione")[1][0] == "0011"
+
+
+def test_check_survives_storage_failure(client, owner, monkeypatch):
+    def broken(*a):
+        raise RuntimeError("giù")
+    monkeypatch.setattr(storage, "put_object", broken)
+    base = f"/api/companies/{beta(client, owner)}"
+    c = run(client, owner, base).json()
+    assert c["summary"]["paid"] == 3 and c["master_files"] == []
+    assert client.get(f"/api/commission-checks/{c['id']}/export", headers=owner, params={"what": "rendicontazione"}).status_code == 400

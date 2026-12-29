@@ -1,6 +1,8 @@
 """Controllo incrociato tra Rendicontazione e Daily, tabelle delle soglie e gruppi di strutture."""
 import hashlib
+import logging
 import re
+import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
@@ -10,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 from .. import audit
 from ..db import get_db
 from ..deps import get_current_user
+from ..integrations import storage
 from ..integrations.ai import get_ai
 from ..services import commission_check as cc
 from ..services.commissions import CommissionError, norm
@@ -18,6 +21,7 @@ from .commissions import _company, _month, _read
 from .common import load
 
 router = APIRouter(tags=["commission-checks"])
+log = logging.getLogger(__name__)
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
@@ -290,6 +294,19 @@ async def _read_all(files: list[UploadFile], label: str) -> list[tuple[str, byte
     return out
 
 
+async def _store_masters(company_id: str, files: list[tuple[str, bytes]], places: list[list[dict]]) -> list[dict]:
+    """Conserva le Rendicontazioni originali. Se l'archivio non risponde il controllo resta valido, senza il file unico."""
+    out = []
+    try:
+        for (name, data), sheets in zip(files, places):
+            path = f"{storage.APP_NAME}/rendicontazioni/{company_id}/{uuid.uuid4()}.bin"
+            out.append({"name": name, "sheets": sheets, "path": await run_in_threadpool(storage.put_object, path, data, "application/octet-stream")})
+    except Exception:
+        log.exception("Rendicontazione non archiviata")
+        return []
+    return out
+
+
 @router.post("/companies/{company_id}/commission-checks")
 async def create_check(company_id: str, month_from: str = Form(...), month_to: str = Form(...), master: list[UploadFile] = File(...),
                        daily: list[UploadFile] = File(...), options: str = Form("{}"), user: dict = Depends(get_current_user)):
@@ -304,7 +321,7 @@ async def create_check(company_id: str, month_from: str = Form(...), month_to: s
         raise HTTPException(400, "Indica per ogni Rendicontazione un mese compreso nel periodo.")
     db = get_db()
     settings = await db.commission_settings.find_one({"company_id": company_id}) or {}
-    parsed, used, ignored = {"master": [], "daily": []}, {}, []
+    parsed, used, ignored, places = {"master": [], "daily": []}, {}, [], []
     try:
         for kind in ("master", "daily"):
             old = settings.get(f"check_{kind}_mapping")
@@ -318,6 +335,8 @@ async def create_check(company_id: str, month_from: str = Form(...), month_to: s
                     parsed[kind].append((t["records"], opt.master_months[i] if kind == "master" else i, t["service"]))
                     used[kind] = {**used[kind], t["service"] or "": t["mapping"]}
                 ignored += [f"{name}: {s}" for s in r["ignored"]]
+                if kind == "master":
+                    places.append([t["place"] for t in r["tables"]])
     except CommissionError as e:
         raise HTTPException(400, str(e))
     raw, stats = await run_in_threadpool(cc.merge, parsed["master"], parsed["daily"], months)
@@ -336,6 +355,7 @@ async def create_check(company_id: str, month_from: str = Form(...), month_to: s
     doc = {"id": new_id(), "company_id": company_id, "month": months[-1], "master_file": ", ".join(n for n, _ in files["master"]),
            "daily_file": ", ".join(n for n, _ in files["daily"]), "stats": stats, **computed, "at": now_iso(),
            "by_name": user.get("name") or user["email"]}
+    doc["master_files"] = await _store_masters(company_id, files["master"], places)
     doc["version"] = await _save_rows(doc["id"], company_id, result["rows"])
     await db.commission_checks.insert_one(dict(doc))
     await audit.log(user, "controllo_provvigioni", company_id, cc.period_key(doc),
@@ -408,12 +428,22 @@ async def delete_check(check_id: str, user: dict = Depends(get_current_user)):
 
 @router.get("/commission-checks/{check_id}/export")
 async def export(check_id: str, what: str = "strutture", structure: str | None = None, user: dict = Depends(get_current_user)):
-    """what=strutture: un Excel (structure) o lo ZIP di tutti; what=differenze: rapporto interno."""
+    """what=strutture: un Excel (structure) o lo ZIP di tutti; what=differenze: rapporto interno;
+    what=rendicontazione: il file del committente con la colonna Struttura."""
     c = await _load_check(check_id, user, "view_commissions")
     rows = await _all_rows(c)
     mime = XLSX
     if what == "differenze":
         name, data = f"controllo_{cc.period_key(c)}.xlsx", await run_in_threadpool(cc.report_xlsx, c, rows)
+    elif what == "rendicontazione":
+        if not c.get("master_files"):
+            raise HTTPException(400, "Per questo controllo il file della Rendicontazione non è stato conservato: ripeti il controllo.")
+        try:
+            files = [(f, await run_in_threadpool(storage.get_object, f["path"])) for f in c["master_files"]]
+        except Exception:
+            log.exception("Rendicontazione non recuperata")
+            raise HTTPException(502, "L'archivio dei file non risponde. Riprova tra poco.")
+        name, data = f"rendicontazione_con_strutture_{cc.period_key(c)}.xlsx", await run_in_threadpool(cc.master_xlsx, c, files, rows)
     elif structure:
         s = next((s for s in c["structures"] if s["key"] == structure), None)
         if not s:

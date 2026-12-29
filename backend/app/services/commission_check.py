@@ -80,14 +80,15 @@ def read_file(kind: str, filename: str, data: bytes, mappings: dict[str, dict] |
               review: bool = False, need_month: bool = False) -> dict:
     """Legge i fogli dei servizi (o il foglio principale, se non ci sono).
 
-    Restituisce {tables: [{service, records, mapping}], ignored} oppure la richiesta di indicare le colonne di un foglio."""
+    Restituisce {tables: [{service, records, mapping, place}], ignored} oppure la richiesta di indicare le colonne di un foglio."""
     fields = MASTER_FIELDS if kind == "master" else DAILY_FIELDS
     mappings, saved = mappings or {}, dict(saved or {})
-    sheets = []
+    sheets, numbers = [], {}
     for name, t in _sheets(filename, data):
-        rows = [["" if c is None else c for c in r] for r in t if any(str(c if c is not None else "").strip() for c in r)]
-        if len(rows) > 1:
-            sheets.append((name, rows))
+        kept = [(i, ["" if c is None else c for c in r]) for i, r in enumerate(t) if any(str(c if c is not None else "").strip() for c in r)]
+        if len(kept) > 1:
+            sheets.append((name, [r for _, r in kept]))
+            numbers[name] = [i for i, _ in kept]
     if not sheets:
         raise CommissionError(f"{filename}: il file è vuoto o ha solo l'intestazione.")
     chosen = [(sheet_service(name), name, rows) for name, rows in sheets if sheet_service(name)]
@@ -112,7 +113,10 @@ def read_file(kind: str, filename: str, data: bytes, mappings: dict[str, dict] |
         if mapping:
             confirmed.append(mapping)
         saved[key] = out["mapping"]
-        tables.append({"service": service, **out})
+        header = numbers[name][out.pop("header_idx")]
+        last_col = max(i for r in rows for i, c in enumerate(r) if str(c).strip())
+        place = {"title": name, "service": service, "header": header, "code_col": out.pop("code_col"), "last_row": numbers[name][-1], "last_col": last_col}
+        tables.append({"service": service, "place": place, **out})
     return {"tables": tables, "ignored": ignored}
 
 
@@ -134,7 +138,8 @@ def _read_table(kind: str, label: str, rows: list[list], fields: dict, mapping: 
         return {"needs_mapping": True, "which": kind, "headers": headers, "mapping": proposed, "missing": missing,
                 "sample": [[_text(c) for c in r] for r in rows[idx + 1: idx + 6]], "fields": {k: v[0] for k, v in fields.items()},
                 "required": required}
-    return {"records": records(rows, idx, headers, proposed), "mapping": proposed}
+    code_col = {h: i for i, h in enumerate(headers)}[proposed["codice_cliente"]]
+    return {"records": records(rows, idx, headers, proposed), "mapping": proposed, "header_idx": idx, "code_col": code_col}
 
 
 def parse_month(value, months: list[str]) -> str | None:
@@ -639,3 +644,114 @@ def report_xlsx(check: dict, rows: list[dict]) -> bytes:
                [[s["name"], s["group"] or "", month_label(p["month"]), p["label"], p["paid"], p["production"], _eur(p["payout_cents"])]
                 for s in check["structures"] for p in s["parts"]], [30, 24, 20, 24, 10, 24, 14])
     return _bytes(wb)
+
+
+# ------------------------------------------------------------------ Rendicontazione con la colonna Struttura
+
+NOT_FOUND = "Non trovata nel Daily"
+
+
+def _structure_finder(check: dict, rows: list[dict]):
+    names = {s["key"]: s["name"] for s in check["structures"]}
+    by_code = defaultdict(list)
+    for r in rows:
+        if r["daily_count"]:
+            by_code[r["code"]].append(r)
+
+    def find(code: str, service: str | None) -> tuple[str, bool]:
+        """(testo della cella, abbinamento certo)"""
+        found = by_code.get(code, [])
+        same = [r for r in found if (r.get("service") == service if service else r["payments"])] or found
+        if not same:
+            return NOT_FOUND, False
+        structures = {norm(s): names.get(norm(s), s) for r in same for s in r["structures"]}
+        if not structures:
+            return "Senza struttura nel Daily", False
+        if len(structures) > 1:
+            return "Da verificare: " + " / ".join(structures.values()), False
+        return next(iter(structures.values())), True
+    return find
+
+
+def _put(ws, row: int, col: int, value, number_format: str | None = None):
+    c = ws.cell(row, col, value)
+    if isinstance(value, str):
+        c.data_type = "s"
+    elif number_format:
+        c.number_format = number_format
+    return c
+
+
+def _open_master(name: str, data: bytes, tables: dict[str, list[list]], values_only: bool):
+    from openpyxl import Workbook, load_workbook
+    if detect_format(name, data) == "xlsx":
+        return load_workbook(io.BytesIO(data), data_only=values_only)
+    wb = Workbook()
+    wb.remove(wb.active)
+    for title, table in tables.items():
+        ws = wb.create_sheet(title or "Rendicontazione")
+        for i, r in enumerate(table, 1):
+            for j, v in enumerate(r, 1):
+                if v not in (None, ""):
+                    _put(ws, i, j, v)
+    return wb
+
+
+def master_xlsx(check: dict, files: list[tuple[dict, bytes]], rows: list[dict]) -> bytes:
+    """La Rendicontazione caricata con in più la colonna Struttura. Più file diventano uno solo: i fogli uguali si accodano."""
+    from copy import copy
+    from openpyxl.styles import PatternFill
+    from openpyxl.utils import get_column_letter, range_boundaries
+    find, many = _structure_finder(check, rows), len(files) > 1
+    warn = PatternFill("solid", fgColor="FCE4D6")
+    out, targets = None, {}
+    for meta, data in files:
+        tables = dict(_sheets(meta["name"], data))
+        wb = _open_master(meta["name"], data, tables, many)
+        if out is None:
+            out = wb
+            if many:
+                for ws in [ws for ws in wb.worksheets if ws.title not in {p["title"] or "Rendicontazione" for p in meta["sheets"]}]:
+                    wb.remove(ws)
+        for p in meta["sheets"]:
+            source, table = wb[p["title"] or "Rendicontazione"], tables[p["title"]]
+            head = [_text(c) for c in table[p["header"]][:p["last_col"] + 1]]
+            key = (p["service"], p["last_col"], tuple(head))
+            col = p["last_col"] + 2
+            if wb is out:
+                ws, shift, start = source, 0, p["header"] + 1
+            elif key in targets:
+                ws, start = targets[key][0], p["header"] + 1
+                shift = targets[key][1] - start
+            else:
+                ws, shift, start = out.create_sheet(source.title), 0, 0
+            if ws is not source:
+                for i in range(start, p["last_row"] + 1):
+                    for j in range(1, p["last_col"] + 2):
+                        c = source.cell(i + 1, j)
+                        if c.value is not None:
+                            _put(ws, i + 1 + shift, j, c.value, c.number_format)
+            if key not in targets or start == 0:
+                titles = ["Struttura (dal Daily)" if "struttura" in map(norm, head) else "Struttura"] + (["File di origine"] if many else [])
+                for n, title in enumerate(titles):
+                    c = _put(ws, p["header"] + 1, col + n, title)
+                    if ws is source:
+                        c._style = copy(ws.cell(p["header"] + 1, p["code_col"] + 1)._style)
+                    ws.column_dimensions[get_column_letter(col + n)].width = 32
+                if ws.auto_filter.ref:
+                    a, b, last, d = range_boundaries(ws.auto_filter.ref)
+                    if last >= p["last_col"] + 1:
+                        ws.auto_filter.ref = f"{get_column_letter(a)}{b}:{get_column_letter(max(last, col + len(titles) - 1))}{d}"
+            for i in range(p["header"] + 1, p["last_row"] + 1):
+                line = table[i]
+                code = _code(line[p["code_col"]]) if p["code_col"] < len(line) else ""
+                if not code:
+                    continue
+                text, sure = find(code, p["service"])
+                c = _put(ws, i + 1 + shift, col, text)
+                if not sure:
+                    c.fill = warn
+                if many:
+                    _put(ws, i + 1 + shift, col + 1, meta["name"])
+            targets[key] = (ws, p["last_row"] + 1 + shift)
+    return _bytes(out)

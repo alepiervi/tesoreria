@@ -47,6 +47,8 @@ FastAPI + MongoDB (motor) backend in /app/backend (routers in app/routers, servi
 
 - 2026-12: Controllo incrociato with multiple gare per month (Fastweb Energia, Fastweb Telefonia, ...). PDF letters uploaded in bulk → AI reads name/month/services/tiers → saved as commission_tariffs status «bozza»; usable only after user confirmation (POST /commission-tariffs/{id}/confirm or PUT). Same PDF refused twice (sha). Service from sheet name: F_1 fisso, M_1 mobile, L_1 luce, G_1 gas, in either file; other sheets ignored and listed to user. Activation = code + service; same code in two services = two activations, both paid to the structure. count_by total/service/row for thresholds. One own table per gara (matched by services). tariffs per month = {gare: [], tables: []}; structures[].parts = production per threshold. Old checks normalised in _load_check. Fixed prizes/penalties still notes only. Not yet tested with real files/letters.
 
+- 2026-12: Controllo incrociato: «Scarica il file unico» = the uploaded Rendicontazione plus a «Struttura» column matched from the Daily (export what=rendicontazione, cc.master_xlsx). Single xlsx keeps formatting, formulas and other sheets; more files are merged (same sheet+headers are appended, «File di origine» column, values only). Uncertain rows are orange with a reason. Originals kept in Emergent Object Storage (integrations/storage.py, commission_checks.master_files), NOT included in the database backup. Checks made before this have no original: user must repeat the check. Not yet tested with real files.
+
 ## Mocked (demo providers)
 None mocked. Not active by choice: open banking, SDI intermediary, PIS payments, WhatsApp (manual alternatives in place)
 

@@ -43,6 +43,7 @@ export default function CheckResult({ check, tariffs, canEdit, onChange, onDelet
       )}
       {check.stats.outside > 0 && <Notice>{check.stats.outside} righe della Rendicontazione sono di mesi fuori dal periodo scelto e non sono state considerate.</Notice>}
       {check.stats.ignored_sheets?.length > 0 && <Notice>Fogli non letti perché non sono F_1, M_1, L_1 o G_1: {check.stats.ignored_sheets.join("; ")}.</Notice>}
+      <MasterFile check={check} onDownload={download} />
       <Structures check={check} onDownload={download} onOpen={setStructure} />
       <Rows check={check} structure={structure} setStructure={setStructure} />
       <Card title="Altre azioni" subtitle={`${periodLabel(check)} · ${check.master_file} e ${check.daily_file} · produzione totale pagata: ${s.production}`}>
@@ -79,6 +80,24 @@ function Recalculate({ check, tariffs, onChange }) {
       <MonthTariffs prefix="recalc" months={check.months} tariffs={tariffs} value={value} onChange={setValue} />
       <Button variant="secondary" className="self-start" data-testid="check-recalculate" loading={busy} onClick={run}>Ricalcola con soglie e gruppi attuali</Button>
     </div>
+  );
+}
+
+function MasterFile({ check, onDownload }) {
+  const [busy, setBusy] = useState(false);
+  const available = check.master_files?.length > 0;
+  const run = async () => {
+    setBusy(true);
+    await onDownload({ what: "rendicontazione" });
+    setBusy(false);
+  };
+  return (
+    <Card title="Rendicontazione con le strutture" subtitle="Un file unico: la Rendicontazione del committente con in più la colonna Struttura, abbinata dal Daily. Contiene gli importi del committente: è per uso interno."
+      actions={<Button data-testid="check-export-master" disabled={!available} loading={busy} onClick={run}>Scarica il file unico (Excel)</Button>}>
+      <p className="text-sm text-muted" data-testid="check-master-note">{available
+        ? "Le righe senza una struttura certa sono evidenziate in arancione, con il motivo."
+        : "Per questo controllo il file originale non è stato conservato: ripeti il controllo per ottenerlo."}</p>
+    </Card>
   );
 }
 
