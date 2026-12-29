@@ -1,0 +1,28 @@
+{
+  "summary": "Frontend-only end-to-end test of the new 'Controllo incrociato' feature at /provvigioni/controllo on company 'Azienda Prova Controllo'. All 10 requested scenarios PASS. PDF upload draft read correctly (Fibra Casa base 50,00 tiers 20->10,00 and 50->20,50; Mobile base 12,00 tier 30->3,00) and can be cancelled. Manual committente 'Gara' and strutture 'Nostra' created and preselected on the Controllo tab. First run with /tmp/rendicontazione.xlsx + /tmp/daily.xlsx for Novembre 2026 returned exactly: 3 pagate, 2 non pagate, 1 differenza, saldo -10,50 vs gare; Alfa Point 30,00, Beta Shop 10,00. Differenza row on Bianchi customer 1002, previsto obiettivo 20,50, paid 10,00, diff -10,50. Second run with 'Fammi controllare le colonne prima' showed two mapping modals (Rendicontazione then Daily) with correct columns preselected and completed. Group 'Insieme' created via suggestion chips (Alfa Point + Beta Shop) and saved. Ricalcola gave Alfa Point 60,00, Beta Shop 30,00, group production 3. Detail view counts match (differenze 1, non_pagate 2, solo_master 1, pagate 3, tutte 7); structure filter and search ('1002') work. Downloads work: differenze report (9.2 KB xlsx), ZIP (9.8 KB, contains alfa_point_2026-11.xlsx and beta_shop_2026-11.xlsx), and single Alfa Point excel contain only paid customers (1001, 1002) with 'da 3' soglia and compenso 30/30 (total 60); the file never prints the committente amounts (base/obiettivo columns are absent as required). Delete fell back to the previous check (history dropdown stays). Regression: /provvigioni, /provvigioni/rendiconti, /provvigioni/impostazioni load with correct H1 and no error nodes. Mobile 390x844 layout has no horizontal overflow.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Structures table (Recalculate view)", "issues": ["The group name badge is rendered immediately next to the structure name without a separating space, producing readings like 'Alfa PointInsieme' / 'Beta ShopInsieme' in the plain-text accessibility tree. Visually a Badge pill separates them, but text selection/copy and screen readers see the two words glued together. Consider adding a whitespace/aria-label between name and group badge."]}
+    ]
+  },
+  "test_report_links": [],
+  "action_items": [
+    "Cosmetic only: when a structure belongs to a group, insert a space (or aria-label) between the name and the group Badge in CheckResult.js Structures() so the accessibility tree does not read 'Alfa PointInsieme'.",
+    "Possible Excel/CSV formula injection risk: in /tmp/rendicontazione.xlsx one client name starts with '=' ('=Rossi') and is copied verbatim into the structure Excel export at 'Attivazioni pagate' row, cell B7. Opening that Excel in a locale that evaluates formulas could trigger it. Consider prefixing values that start with = + - @ with an apostrophe when writing cells."
+  ],
+  "critical_code_review_comments": [
+    "CheckResult.js Rows(): useEffect debounce (250 ms) correctly aborts in-flight requests with a 'live' flag, but the loading spinner is not shown while the next page is fetching (!data branch); users see stale rows while filters change. Minor UX.",
+    "Check.js NewCheck.run(): on error, both mapping and maps are reset even if the error happened on the second mapping step; the user has to re-select columns for the first file again. Consider keeping the already-confirmed mappings in maps."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "not tested (frontend only)", "frontend": "100% (10/10 requested scenarios pass)"},
+  "test_credentials": "prova.controllo@example.com + TOTP from the provided secret (preview-only). Used, no edits to the account.",
+  "seed_data_creation": "Inside 'Azienda Prova Controllo' only: committente tariff 'Gara' (Fibra, from 2026-11), strutture tariff 'Nostra' (from 2026-11), group 'Insieme' (Alfa Point + Beta Shop). Two commission-check records were created (the first run, kept; the review-columns run, deleted at the end). No seed data from other companies was touched.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Login uses TOTP (secret in the task). Wait for a window with >=10 s remaining before entering the code. The gare-pdf-file input is 'hidden' - use set_input_files and skip wait_for_selector(visible). The AI PDF read takes ~15-45 s. Checks/tariffs/groups created during the run are still in the DB of 'Azienda Prova Controllo' (tmp-check-company); only one check was deleted. The '=Rossi' name comes straight from /tmp/rendicontazione.xlsx and lands in the exported Excel - potential formula injection to flag with product owner.",
+  "rca of the issue": "No functional defects found; see action_items for the two cosmetic / hardening notes."
+}

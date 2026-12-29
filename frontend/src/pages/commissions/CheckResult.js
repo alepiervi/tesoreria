@@ -94,7 +94,7 @@ function Structures({ check, onDownload, onOpen }) {
             {check.structures.map((s) => (
               <tr key={s.key} className="border-b border-soft" data-testid={`check-structure-${s.key.replace(/\s/g, "-")}`}>
                 <td className="px-5 py-2.5"><button type="button" className="text-left font-semibold hover:underline" onClick={() => onOpen(s.key)}>{s.name}</button>
-                  {s.group && <Badge tone="blue" className="ml-2">{s.group}</Badge>}
+                  {" "}{s.group && <Badge tone="blue" className="ml-2">{s.group}</Badge>}
                   {s.without_amount > 0 && <span className="block text-xs text-warn-text">{s.without_amount} attivazioni senza compenso (soglia o offerta)</span>}</td>
                 <td className="num py-2.5 pr-3 text-right">{s.paid}</td><td className="num py-2.5 pr-3 text-right">{s.unpaid}</td>
                 <td className="num py-2.5 pr-3 text-right">{check.gara ? s.different : "—"}</td><td className="num py-2.5 pr-3 text-right">{s.production}</td>
