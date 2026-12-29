@@ -71,5 +71,8 @@ async def create_indexes():
     await db.commission_sales.create_index([("company_id", 1), ("customer_cf", 1), ("account", 1), ("seller_code", 1)], unique=True)
     await db.commission_statements.create_index([("company_id", 1), ("month", 1), ("beneficiary_id", 1)], unique=True)
     await db.commission_partners.create_index("company_id")
+    await db.commission_tariffs.create_index("company_id")
+    await db.commission_checks.create_index([("company_id", 1), ("at", -1)])
+    await db.commission_check_rows.create_index([("check_id", 1), ("version", 1), ("n", 1)])
     await db.commission_offers.create_index([("company_id", 1), ("partner_id", 1)])
     await db.commission_beneficiaries.create_index("company_id")

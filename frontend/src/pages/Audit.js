@@ -39,6 +39,7 @@ const ACTIONS = {
   commessa_creata: "Commessa creata", rimanenze_registrate: "Rimanenze registrate",
   avanzamenti_importati: "Avanzamenti partner importati", backoffice_importato: "File backoffice importato",
   listino_provvigioni: "Listino provvigioni modificato", percettore_provvigioni: "Struttura o dipendente aggiunto",
+  soglie_provvigioni: "Soglie provvigioni modificate", gruppi_strutture: "Gruppi di strutture modificati", controllo_provvigioni: "Controllo incrociato provvigioni",
   gara_provvigioni: "Gara creata", attivazione_assegnata: "Attivazione assegnata a mano",
   provvigioni_approvate: "Rendiconti provvigioni approvati", provvigioni_riaperte: "Rendiconto provvigioni riaperto",
 };

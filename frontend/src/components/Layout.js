@@ -121,6 +121,7 @@ export default function Layout() {
       title: "Provvigioni",
       items: [
         { to: "/provvigioni", label: "Attivazioni", icon: "antenna", end: true },
+        { to: "/provvigioni/controllo", label: "Controllo incrociato", icon: "link" },
         { to: "/provvigioni/rendiconti", label: "Rendiconti", icon: "receiptcheck" },
         { to: "/provvigioni/impostazioni", label: "Listino e venditori", icon: "sliders" },
       ],

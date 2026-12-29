@@ -1,0 +1,178 @@
+import { useEffect, useState } from "react";
+import { Badge, Button, Card, Empty, Field, Loading, Notice, Stat, useToast } from "../../components/ui";
+import { api, blobErrorMessage, downloadFile, errorMessage } from "../../lib/api";
+import { eur } from "../../lib/format";
+import { TariffSelect, monthLabel } from "./shared";
+
+const STATE = { pagata: ["Pagata", "blue"], non_pagata: ["Non pagata", "orange"], non_attesa: ["Non attiva nel Daily", "gray"], solo_master: ["Solo in Rendicontazione", "dark"] };
+const VIEWS = [["differenze", "Differenze di importo", "different"], ["non_pagate", "Non pagate", "unpaid"], ["solo_master", "Solo in Rendicontazione", "only_master"],
+  ["verificare", "Da verificare", "to_verify"], ["pagate", "Pagate", "paid"], ["tutte", "Tutte", null]];
+const money = (v) => (v === null || v === undefined ? "—" : eur(v));
+
+export default function CheckResult({ check, tariffs, canEdit, onChange, onDeleted }) {
+  const toast = useToast();
+  const [structure, setStructure] = useState("");
+  const s = check.summary;
+  const download = async (params) => {
+    try {
+      await downloadFile(`/commission-checks/${check.id}/export`, params, `controllo_${check.month}`);
+    } catch (e) {
+      toast(await blobErrorMessage(e), "orange");
+    }
+  };
+  const remove = async () => {
+    if (!window.confirm("Eliminare questo controllo?")) return;
+    try {
+      await api.delete(`/commission-checks/${check.id}`);
+      onDeleted();
+    } catch (e) {
+      toast(errorMessage(e), "orange");
+    }
+  };
+  return (
+    <>
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(180px,1fr))] gap-4" data-testid="check-summary">
+        <Stat label="Attivazioni pagate" value={String(s.paid)} sub={`Rendicontazione: ${eur(s.paid_cents)}`} />
+        <Stat label="Non pagate" value={String(s.unpaid)} tone={s.unpaid ? "warn" : undefined} sub={check.gara ? `Mancano ${eur(s.missing_cents)}` : "Nel Daily, senza pagamento"} />
+        <Stat label="Pagate con differenze" value={check.gara ? String(s.different) : "—"} tone={s.different ? "warn" : undefined} sub={check.gara ? `Saldo ${eur(s.diff_cents)} rispetto alle gare` : "Nessuna gara scelta"} />
+        <Stat label="Da dare alle strutture" value={money(s.payout_cents)} sub={check.table?.name || "Nessuna tabella scelta"} />
+      </div>
+      {s.no_structure > 0 && <Notice tone="orange">{s.no_structure} attivazioni pagate non hanno una struttura certa: non entrano in nessun file. Le trovi in «Da verificare».</Notice>}
+      {check.stats.master_skipped + check.stats.daily_skipped > 0 && (
+        <Notice>Righe senza codice cliente, non considerate: {check.stats.master_skipped} nella Rendicontazione, {check.stats.daily_skipped} nel Daily.</Notice>
+      )}
+      <Structures check={check} onDownload={download} onOpen={setStructure} />
+      <Rows check={check} structure={structure} setStructure={setStructure} />
+      <Card title="Altre azioni" subtitle={`${monthLabel(check.month)} · ${check.master_file} e ${check.daily_file} · produzione totale pagata: ${s.production}`}>
+        <div className="flex flex-wrap items-end gap-3">
+          <Button variant="secondary" data-testid="check-export-report" onClick={() => download({ what: "differenze" })}>Scarica il rapporto differenze</Button>
+          {canEdit && <Button variant="danger" data-testid="check-delete" onClick={remove}>Elimina controllo</Button>}
+        </div>
+        {canEdit && <Recalculate check={check} tariffs={tariffs} onChange={onChange} />}
+      </Card>
+    </>
+  );
+}
+
+function Recalculate({ check, tariffs, onChange }) {
+  const toast = useToast();
+  const existing = (id) => (tariffs.some((t) => t.id === id) ? id : "");
+  const [gara, setGara] = useState(existing(check.gara?.id));
+  const [table, setTable] = useState(existing(check.table?.id));
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    try {
+      const r = await api.post(`/commission-checks/${check.id}/recalculate`, { gara_id: gara || null, table_id: table || null });
+      toast("Controllo ricalcolato");
+      onChange(r.data);
+    } catch (e) {
+      toast(errorMessage(e), "orange");
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="mt-5 grid items-end gap-3 border-t border-soft pt-4 lg:grid-cols-[1fr_1fr_auto]">
+      <Field label="Gare del committente" htmlFor="recalc-gara"><TariffSelect id="recalc-gara" tariffs={tariffs} kind="committente" value={gara} onChange={setGara} /></Field>
+      <Field label="Nostra tabella" htmlFor="recalc-table"><TariffSelect id="recalc-table" tariffs={tariffs} kind="strutture" value={table} onChange={setTable} /></Field>
+      <Button variant="secondary" data-testid="check-recalculate" loading={busy} onClick={run}>Ricalcola con soglie e gruppi attuali</Button>
+    </div>
+  );
+}
+
+function Structures({ check, onDownload, onOpen }) {
+  return (
+    <Card padded={false} title="Strutture" subtitle="Ogni file contiene solo le attivazioni pagate e il compenso della struttura, mai gli importi del committente"
+      actions={<Button data-testid="check-export-all" disabled={!check.structures.some((x) => x.paid)} onClick={() => onDownload({})}>Scarica tutti i file (ZIP)</Button>}>
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[860px] text-sm">
+          <thead><tr className="table-head text-left">
+            <th className="px-5 py-3">Struttura</th><th className="py-3 pr-3 text-right">Pagate</th><th className="py-3 pr-3 text-right">Non pagate</th>
+            <th className="py-3 pr-3 text-right">Differenze</th><th className="py-3 pr-3 text-right">Produzione per la soglia</th><th className="py-3 pr-3 text-right">Compenso</th><th className="py-3 pr-5" />
+          </tr></thead>
+          <tbody>
+            {check.structures.map((s) => (
+              <tr key={s.key} className="border-b border-soft" data-testid={`check-structure-${s.key.replace(/\s/g, "-")}`}>
+                <td className="px-5 py-2.5"><button type="button" className="text-left font-semibold hover:underline" onClick={() => onOpen(s.key)}>{s.name}</button>
+                  {s.group && <Badge tone="blue" className="ml-2">{s.group}</Badge>}
+                  {s.without_amount > 0 && <span className="block text-xs text-warn-text">{s.without_amount} attivazioni senza compenso (soglia o offerta)</span>}</td>
+                <td className="num py-2.5 pr-3 text-right">{s.paid}</td><td className="num py-2.5 pr-3 text-right">{s.unpaid}</td>
+                <td className="num py-2.5 pr-3 text-right">{check.gara ? s.different : "—"}</td><td className="num py-2.5 pr-3 text-right">{s.production}</td>
+                <td className="num py-2.5 pr-3 text-right font-semibold">{money(s.payout_cents)}</td>
+                <td className="py-2.5 pr-5 text-right"><Button variant="secondary" className="min-h-[36px]" disabled={!s.paid} onClick={() => onDownload({ structure: s.key })}>Excel</Button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  );
+}
+
+function Rows({ check, structure, setStructure }) {
+  const [view, setView] = useState(check.summary.different ? "differenze" : check.summary.unpaid ? "non_pagate" : "tutte");
+  const [q, setQ] = useState("");
+  const [limit, setLimit] = useState(100);
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let live = true;
+    const t = setTimeout(() => {
+      api.get(`/commission-checks/${check.id}/rows`, { params: { view, limit, structure: structure || undefined, q: q || undefined } })
+        .then((r) => { if (live) { setData(r.data); setError(""); } }).catch((e) => live && setError(errorMessage(e)));
+    }, 250);
+    return () => { live = false; clearTimeout(t); };
+  }, [check.id, view, q, limit, structure]);
+  return (
+    <Card padded={false} title="Dettaglio attivazioni">
+      <div className="flex flex-wrap items-end gap-3 px-5">
+        <Field label="Mostra" htmlFor="cr-view">
+          <select id="cr-view" data-testid="check-view-select" className="input" value={view} onChange={(e) => { setView(e.target.value); setLimit(100); }}>
+            {VIEWS.map(([k, label, n]) => <option key={k} value={k}>{label}{n ? ` (${check.summary[n]})` : ""}</option>)}
+          </select>
+        </Field>
+        <Field label="Struttura" htmlFor="cr-structure">
+          <select id="cr-structure" data-testid="check-structure-select" className="input" value={structure} onChange={(e) => setStructure(e.target.value)}>
+            <option value="">Tutte</option>
+            {check.structures.map((s) => <option key={s.key} value={s.key}>{s.name}</option>)}
+          </select>
+        </Field>
+        <Field label="Cerca" htmlFor="cr-q"><input id="cr-q" data-testid="check-search" className="input" placeholder="Customer no, cliente, offerta" value={q} onChange={(e) => setQ(e.target.value)} /></Field>
+        {data && <span className="pb-3 text-xs text-muted">{data.total} righe</span>}
+      </div>
+      {error && <div className="p-5"><Notice tone="orange">{error}</Notice></div>}
+      {!data ? !error && <Loading /> : data.items.length === 0 ? <Empty title="Nessuna attivazione con questi filtri" /> : (
+        <div className="mt-4 overflow-x-auto">
+          <table className="w-full min-w-[1060px] text-sm" data-testid="check-rows">
+            <thead><tr className="table-head text-left">
+              <th className="px-5 py-3">Cliente</th><th className="py-3 pr-3">Struttura e offerta</th><th className="py-3 pr-3">Esito</th>
+              <th className="py-3 pr-3 text-right">Base</th><th className="py-3 pr-3 text-right">Obiettivo</th><th className="py-3 pr-3 text-right">Totale pagato</th><th className="py-3 pr-5 text-right">Differenza</th>
+            </tr></thead>
+            <tbody>
+              {data.items.map((r) => (
+                <tr key={r.code} className="border-b border-soft align-top">
+                  <td className="px-5 py-3"><b>{r.name || r.customer_no}</b><span className="block text-xs text-muted">{r.customer_no}</span></td>
+                  <td className="py-3 pr-3">{r.structure || r.structures.join(", ") || "—"}<span className="block text-xs text-muted">{r.offer}</span></td>
+                  <td className="py-3 pr-3"><Badge tone={STATE[r.status][1]}>{STATE[r.status][0]}</Badge>
+                    {r.issues.map((i) => <span key={i} className="mt-1 block max-w-[300px] text-xs text-warn-text">{i}</span>)}</td>
+                  <Paid value={r.base} expected={r.expected_base} /><Paid value={r.objective} expected={r.expected_objective} />
+                  <td className="num py-3 pr-3 text-right font-semibold">{eur(r.paid_cents)}{r.other !== 0 && <span className="block text-xs font-normal text-muted">di cui altro {eur(r.other)}</span>}</td>
+                  <td className={`num py-3 pr-5 text-right font-semibold ${r.diff_cents < 0 ? "text-warn-amount" : ""}`}>{money(r.diff_cents)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {data && data.total > data.items.length && limit < 2000 && (
+        <div className="border-t border-soft px-5 py-3 text-center"><Button variant="secondary" onClick={() => setLimit((l) => Math.min(l + 200, 2000))}>Mostra altre</Button></div>
+      )}
+    </Card>
+  );
+}
+
+function Paid({ value, expected }) {
+  return (
+    <td className="num py-3 pr-3 text-right">{eur(value)}{expected !== null && expected !== undefined && <span className="block text-xs text-muted">previsto {eur(expected)}</span>}</td>
+  );
+}

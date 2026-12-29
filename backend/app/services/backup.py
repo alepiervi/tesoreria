@@ -22,6 +22,7 @@ COLLECTIONS = [
     "payrolls", "month_closes", "central_risk", "inventories", "business_plans",
     "commission_partners", "commission_offers", "commission_beneficiaries", "commission_contests", "commission_sales",
     "commission_activations", "commission_statements", "commission_imports", "commission_settings",
+    "commission_tariffs", "commission_checks", "commission_check_rows",
 ]
 
 

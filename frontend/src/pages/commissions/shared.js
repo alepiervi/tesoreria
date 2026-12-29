@@ -42,7 +42,7 @@ export function MappingModal({ value, onClose, onConfirm, busy }) {
     <Modal open wide onClose={onClose} title={`Colonne del file · ${value.title || ""}`}
       footer={<><Button variant="secondary" onClick={onClose}>Annulla</Button><Button onClick={confirm} loading={busy}>Importa con queste colonne</Button></>}>
       <div className="flex flex-col gap-4">
-        <p className="text-sm text-muted">Il programma non ha riconosciuto tutte le colonne. Indicale una volta: la prossima volta il file di questo formato si legge da solo.</p>
+        <p className="text-sm text-muted">{value.intro || "Il programma non ha riconosciuto tutte le colonne. Indicale una volta: la prossima volta il file di questo formato si legge da solo."}</p>
         <div className="grid gap-3 sm:grid-cols-2">
           {Object.entries(value.fields).map(([k, label]) => (
             <Field key={k} label={`${label}${(value.required || []).includes(k) ? " *" : ""}`} htmlFor={`map-${k}`}>
@@ -68,5 +68,16 @@ export function MappingModal({ value, onClose, onConfirm, busy }) {
         <ErrorBox>{error}</ErrorBox>
       </div>
     </Modal>
+  );
+}
+
+export function TariffSelect({ id, tariffs, kind, value, onChange }) {
+  return (
+    <select id={id} data-testid={`${id}-select`} className="input" value={value} onChange={(e) => onChange(e.target.value)}>
+      <option value="">— nessuna —</option>
+      {tariffs.filter((t) => t.kind === kind).map((t) => (
+        <option key={t.id} value={t.id}>{t.name} · da {monthLabel(t.valid_from)}{t.valid_to ? ` a ${monthLabel(t.valid_to)}` : ""}</option>
+      ))}
+    </select>
   );
 }

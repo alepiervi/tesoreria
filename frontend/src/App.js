@@ -46,6 +46,7 @@ import { ForcePasswordChange } from "./components/PasswordTools";
 import DevErrors from "./pages/developer/Errors";
 import DevOwnerInvite from "./pages/developer/OwnerInvite";
 import DevStatus from "./pages/developer/Status";
+import CommissionCheck from "./pages/commissions/Check";
 import CommissionSetup from "./pages/commissions/Setup";
 import CommissionStatements from "./pages/commissions/Statements";
 
@@ -104,6 +105,7 @@ export default function App() {
               <Route path="/gruppo/liquidita" element={<GroupCash />} />
               <Route path="/gruppo/confronto" element={<Compare />} />
               <Route path="/provvigioni" element={<Activations />} />
+              <Route path="/provvigioni/controllo" element={<CommissionCheck />} />
               <Route path="/provvigioni/rendiconti" element={<CommissionStatements />} />
               <Route path="/provvigioni/impostazioni" element={<CommissionSetup />} />
               <Route path="/sviluppatore" element={<DevStatus />} />
