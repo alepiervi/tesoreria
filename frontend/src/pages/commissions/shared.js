@@ -24,6 +24,60 @@ export function monthOptions(back = 12) {
 const MONTHS = ["Gennaio", "Febbraio", "Marzo", "Aprile", "Maggio", "Giugno", "Luglio", "Agosto", "Settembre", "Ottobre", "Novembre", "Dicembre"];
 export const monthLabel = (m) => `${MONTHS[Number(m.slice(5, 7)) - 1]} ${m.slice(0, 4)}`;
 
+export const periodLabel = (c) => (c.months?.length > 1 ? `${monthLabel(c.months[0])} – ${monthLabel(c.months[c.months.length - 1])}` : monthLabel(c.month));
+
+export const SERVICES = { F: "Fisso", M: "Mobile", L: "Luce", G: "Gas" };
+const ALL = Object.keys(SERVICES);
+
+export function servicesLabel(services) {
+  const s = (services || []).join("");
+  if (!s || s.length === ALL.length) return "Tutti i servizi";
+  return { FM: "Telefonia", LG: "Energia" }[s] || services.map((k) => SERVICES[k]).join(", ");
+}
+
+const usable = (tariffs, kind, month) => tariffs
+  .filter((t) => t.kind === kind && t.status !== "bozza" && t.valid_from <= month && (!t.valid_to || t.valid_to >= month))
+  .sort((a, b) => `${b.valid_from}${b.created_at}`.localeCompare(`${a.valid_from}${a.created_at}`));
+
+/** Per ogni servizio propone la gara (o tabella) più recente valida nel mese. */
+export function autoTariffs(tariffs, kind, month) {
+  const covered = new Set();
+  return usable(tariffs, kind, month).filter((t) => {
+    const services = t.services?.length ? t.services : ALL;
+    const adds = services.some((s) => !covered.has(s));
+    services.forEach((s) => covered.add(s));
+    return adds;
+  }).map((t) => t.id);
+}
+
+/** Gare e tabelle delle strutture da usare per ogni mese. value: {mese: {gare: [id], tables: [id]}} */
+export function MonthTariffs({ prefix, months, tariffs, value, onChange }) {
+  const toggle = (m, k, id) => {
+    const list = value[m][k];
+    onChange({ ...value, [m]: { ...value[m], [k]: list.includes(id) ? list.filter((x) => x !== id) : [...list, id] } });
+  };
+  return (
+    <div className="flex flex-col gap-3">
+      {months.map((m) => (
+        <div key={m} className="grid gap-4 rounded-lg border border-line p-4 lg:grid-cols-2" data-testid={`${prefix}-tariffs-${m}`}>
+          {[["gare", "committente", "Gare del committente"], ["tables", "strutture", "Nostre tabelle per le strutture"]].map(([k, kind, label]) => (
+            <fieldset key={k} className="flex min-w-0 flex-col gap-2 text-sm">
+              <legend className="label mb-2">{label} · {monthLabel(m)}</legend>
+              {usable(tariffs, kind, m).map((t) => (
+                <label key={t.id} className="flex items-start gap-2">
+                  <input type="checkbox" className="mt-0.5 h-4 w-4" data-testid={`${prefix}-${k}-${m}-${t.id}`} checked={value[m][k].includes(t.id)} onChange={() => toggle(m, k, t.id)} />
+                  <span>{t.name} <span className="text-muted">({servicesLabel(t.services)})</span></span>
+                </label>
+              ))}
+              {usable(tariffs, kind, m).length === 0 && <span className="text-muted">Nessuna valida in questo mese</span>}
+            </fieldset>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /** Scelta delle colonne del file quando il programma non le riconosce da solo. */
 export function MappingModal({ value, onClose, onConfirm, busy }) {
   const [mapping, setMapping] = useState({});
@@ -68,16 +122,5 @@ export function MappingModal({ value, onClose, onConfirm, busy }) {
         <ErrorBox>{error}</ErrorBox>
       </div>
     </Modal>
-  );
-}
-
-export function TariffSelect({ id, tariffs, kind, value, onChange }) {
-  return (
-    <select id={id} data-testid={`${id}-select`} className="input" value={value} onChange={(e) => onChange(e.target.value)}>
-      <option value="">— nessuna —</option>
-      {tariffs.filter((t) => t.kind === kind).map((t) => (
-        <option key={t.id} value={t.id}>{t.name} · da {monthLabel(t.valid_from)}{t.valid_to ? ` a ${monthLabel(t.valid_to)}` : ""}</option>
-      ))}
-    </select>
   );
 }

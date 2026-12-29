@@ -6,10 +6,9 @@ import { useAuth } from "../../lib/auth";
 import { fmtDateTime } from "../../lib/format";
 import CheckResult from "./CheckResult";
 import CheckRules from "./CheckRules";
-import { MappingModal, TariffSelect, monthLabel, monthOptions } from "./shared";
+import { MappingModal, MonthTariffs, autoTariffs, monthLabel, monthOptions, periodLabel } from "./shared";
 
 const FILES = { master: "Rendicontazione", daily: "Daily" };
-const validFor = (tariffs, kind, month) => tariffs.filter((t) => t.kind === kind && t.valid_from <= month && (!t.valid_to || t.valid_to >= month));
 
 export default function CommissionCheck() {
   const [company, setCompany] = usePageCompany("view_commissions");
@@ -63,7 +62,7 @@ function Body({ company, tab, goToRules }) {
       {checks.length > 0 && (
         <Field label="Controlli salvati" htmlFor="check-history">
           <select id="check-history" data-testid="check-history-select" className="input w-full max-w-xl" value={check?.id || ""} onChange={(e) => open(e.target.value)}>
-            {checks.map((c) => <option key={c.id} value={c.id}>{monthLabel(c.month)} · {fmtDateTime(c.at)} · {c.master_file}</option>)}
+            {checks.map((c) => <option key={c.id} value={c.id}>{periodLabel(c)} · {fmtDateTime(c.at)} · {c.master_file}</option>)}
           </select>
         </Field>
       )}
@@ -77,33 +76,44 @@ function Body({ company, tab, goToRules }) {
 
 function NewCheck({ company, setup, goToRules, onDone }) {
   const toast = useToast();
-  const months = monthOptions();
-  const [month, setMonth] = useState(months[0]);
-  const [files, setFiles] = useState({ master: null, daily: null });
+  const options = monthOptions(24);
+  const [from, setFrom] = useState(options[0]);
+  const [to, setTo] = useState(options[0]);
+  const [files, setFiles] = useState({ master: [], daily: [] });
+  const [fileMonths, setFileMonths] = useState({});
   const [chosen, setChosen] = useState({});
   const [review, setReview] = useState(false);
   const [maps, setMaps] = useState({});
   const [mapping, setMapping] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const gara = chosen.gara ?? validFor(setup.tariffs, "committente", month)[0]?.id ?? "";
-  const table = chosen.table ?? validFor(setup.tariffs, "strutture", month)[0]?.id ?? "";
+  const drafts = setup.tariffs.filter((t) => t.status === "bozza").length;
+  const months = options.filter((m) => m >= from && m <= to).reverse();
+  const tariffs = Object.fromEntries(months.map((m) => [m, {
+    gare: autoTariffs(setup.tariffs, "committente", m), tables: autoTariffs(setup.tariffs, "strutture", m), ...chosen[m],
+  }]));
+  const monthOf = (i) => {
+    const m = fileMonths[i] ?? (months.length === 1 ? months[0] : "");
+    return months.includes(m) ? m : "";
+  };
+  const without = (k) => months.filter((m) => !tariffs[m][k].length).map(monthLabel).join(", ");
+
+  const changeFrom = (m) => { setFrom(m); if (to < m) setTo(m); setFileMonths({}); };
+  const changeTo = (m) => { setTo(m); if (from > m) setFrom(m); setFileMonths({}); };
+  const changeFiles = (k, list) => { setFiles({ ...files, [k]: list }); setMaps({}); if (k === "master") setFileMonths({}); };
 
   const run = async (currentMaps) => {
     const fd = new FormData();
-    fd.append("month", month);
-    fd.append("master", files.master);
-    fd.append("daily", files.daily);
-    fd.append("review", String(review));
-    if (gara) fd.append("gara_id", gara);
-    if (table) fd.append("table_id", table);
-    Object.entries(currentMaps).forEach(([k, v]) => fd.append(`${k}_mapping`, JSON.stringify(v)));
+    fd.append("month_from", from);
+    fd.append("month_to", to);
+    Object.entries(files).forEach(([k, list]) => list.forEach((f) => fd.append(k, f)));
+    fd.append("options", JSON.stringify({ master_months: files.master.map((_, i) => monthOf(i) || null), tariffs, mappings: currentMaps, review }));
     setBusy(true);
     setError("");
     try {
       const r = await api.post(`/companies/${company.id}/commission-checks`, fd);
       if (r.data.needs_mapping) {
-        setMapping({ ...r.data, title: FILES[r.data.which],
+        setMapping({ ...r.data, title: [FILES[r.data.which], r.data.filename, r.data.sheet && `foglio ${r.data.sheet}`].filter(Boolean).join(" · "),
           intro: r.data.missing.length ? undefined : "Controlla che ogni dato sia letto dalla colonna giusta. La scelta resta memorizzata per i prossimi file." });
       } else {
         setMapping(null);
@@ -121,41 +131,57 @@ function NewCheck({ company, setup, goToRules, onDone }) {
     }
   };
   const confirm = (m) => {
-    const next = { ...maps, [mapping.which]: m };
+    const next = { ...maps, [mapping.key]: { ...maps[mapping.key], [mapping.service]: m } };
     setMaps(next);
     run(next);
   };
 
   return (
-    <Card title="Nuovo controllo" subtitle="A ogni controllo carica la Rendicontazione aggiornata e il Daily. I file vengono abbinati per codice cliente / Customer no.">
+    <Card title="Nuovo controllo" subtitle="Scegli uno o più mesi e carica i file: vengono abbinati per codice cliente / Customer no. I fogli F_1, M_1, L_1 e G_1 vengono letti come fisso, mobile, luce e gas.">
       <div className="grid gap-4 lg:grid-cols-2">
-        {Object.entries(FILES).map(([k, label]) => (
-          <Field key={k} label={k === "master" ? "Rendicontazione (file master)" : "Daily (il nostro file)"} htmlFor={`file-${k}`}>
-            <input id={`file-${k}`} data-testid={`check-${k}-file`} aria-label={label} type="file" accept=".xlsx,.xlsm,.xls,.csv" className="input py-2"
-              onChange={(e) => { setFiles({ ...files, [k]: e.target.files?.[0] || null }); setMaps({}); }} />
+        {[["from", "Dal mese", from, changeFrom], ["to", "Al mese", to, changeTo]].map(([k, label, value, change]) => (
+          <Field key={k} label={label} htmlFor={`check-month-${k}`}>
+            <select id={`check-month-${k}`} data-testid={`check-month-${k}`} className="input" value={value} onChange={(e) => change(e.target.value)}>
+              {options.map((m) => <option key={m} value={m}>{monthLabel(m)}</option>)}
+            </select>
           </Field>
         ))}
-        <Field label="Mese" htmlFor="check-month">
-          <select id="check-month" data-testid="check-month-select" className="input" value={month} onChange={(e) => { setMonth(e.target.value); setChosen({}); }}>
-            {months.map((m) => <option key={m} value={m}>{monthLabel(m)}</option>)}
-          </select>
-        </Field>
-        <Field label="Gare del committente" htmlFor="check-gara"><TariffSelect id="check-gara" tariffs={setup.tariffs} kind="committente" value={gara} onChange={(v) => setChosen({ ...chosen, gara: v })} /></Field>
-        <Field label="Nostra tabella per le strutture" htmlFor="check-table"><TariffSelect id="check-table" tariffs={setup.tariffs} kind="strutture" value={table} onChange={(v) => setChosen({ ...chosen, table: v })} /></Field>
-        <label className="flex items-center gap-2 self-end pb-3 text-sm">
+        {Object.keys(FILES).map((k) => (
+          <Field key={k} label={k === "master" ? "Rendicontazione (file master)" : "Daily (il nostro file)"} htmlFor={`file-${k}`} hint="Puoi scegliere più file insieme">
+            <input id={`file-${k}`} data-testid={`check-${k}-file`} type="file" multiple accept=".xlsx,.xlsm,.xls,.csv" className="input py-2"
+              onChange={(e) => changeFiles(k, Array.from(e.target.files || []))} />
+          </Field>
+        ))}
+      </div>
+      <div className="mt-4 flex flex-col gap-4">
+        {files.master.length > 0 && (months.length > 1 || files.master.length > 1) && (
+          <div className="flex flex-col gap-3 rounded-lg border border-line p-4">
+            <p className="text-sm text-muted">In quale mese sono stati pagati gli importi di ogni Rendicontazione? Se un file contiene più mesi, lascia «Lo dice il file».</p>
+            {files.master.map((f, i) => (
+              <Field key={`${f.name}-${i}`} label={f.name} htmlFor={`master-month-${i}`}>
+                <select id={`master-month-${i}`} data-testid={`check-master-month-${i}`} className="input w-full max-w-sm" value={monthOf(i)} onChange={(e) => setFileMonths({ ...fileMonths, [i]: e.target.value })}>
+                  <option value="">Lo dice il file (colonna del mese)</option>
+                  {months.map((m) => <option key={m} value={m}>{monthLabel(m)}</option>)}
+                </select>
+              </Field>
+            ))}
+          </div>
+        )}
+        <MonthTariffs prefix="check" months={months} tariffs={setup.tariffs} value={tariffs} onChange={setChosen} />
+        {months.length > 1 && <p className="text-sm text-muted">Le soglie si contano mese per mese: ogni attivazione vale nel mese in cui il committente la paga.</p>}
+        <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" data-testid="check-review-columns" className="h-4 w-4" checked={review} onChange={(e) => setReview(e.target.checked)} /> Fammi controllare le colonne prima
         </label>
-      </div>
-      <div className="mt-4 flex flex-col gap-3">
-        {(!gara || !table) && (
+        {drafts > 0 && <Notice tone="orange">Gare lette dal PDF e ancora da confermare: {drafts}. <button type="button" data-testid="check-go-drafts" className="font-semibold underline" onClick={goToRules}>Confermale qui</button></Notice>}
+        {(without("gare") || without("tables")) && (
           <Notice tone="orange">
-            {!gara && "Senza gare del committente vedi chi è stato pagato, ma non le differenze di importo. "}
-            {!table && "Senza la nostra tabella i file delle strutture escono senza compenso. "}
+            {without("gare") && `Senza gare del committente (${without("gare")}) vedi chi è stato pagato, ma non le differenze di importo. `}
+            {without("tables") && `Senza le nostre tabelle (${without("tables")}) il compenso delle strutture non si calcola. `}
             <button type="button" data-testid="check-go-rules" className="font-semibold underline" onClick={goToRules}>Inseriscile qui</button>
           </Notice>
         )}
-        <ErrorBox>{error}</ErrorBox>
-        <Button data-testid="check-run-button" className="self-start" loading={busy} disabled={!files.master || !files.daily} onClick={() => run({})}>Avvia il controllo</Button>
+        <ErrorBox>{months.length > 12 ? "Puoi controllare al massimo 12 mesi alla volta." : error}</ErrorBox>
+        <Button data-testid="check-run-button" className="self-start" loading={busy} disabled={!files.master.length || !files.daily.length || months.length > 12} onClick={() => run({})}>Avvia il controllo</Button>
       </div>
       <MappingModal value={mapping} busy={busy} onClose={() => { setMapping(null); setMaps({}); }} onConfirm={confirm} />
     </Card>
