@@ -8,7 +8,12 @@ import CheckResult from "./CheckResult";
 import CheckRules from "./CheckRules";
 import { MappingModal, MonthTariffs, autoTariffs, monthLabel, monthOptions, periodLabel } from "./shared";
 
-const FILES = { master: "Rendicontazione", daily: "Daily" };
+const FILES = { master: "Rendicontazione", daily: "Daily", production: "Produzione lorda" };
+const FILE_LABELS = {
+  master: ["Rendicontazione (file master)", "Puoi scegliere più file insieme"],
+  daily: ["Daily (il nostro file)", "Comprendi anche i mesi in cui i contratti sono stati inseriti: servono per le soglie del committente"],
+  production: ["Produzione lorda", "Conteggi per le soglie delle strutture, nel mese in cui i contratti sono stati inseriti"],
+};
 
 export default function CommissionCheck() {
   const [company, setCompany] = usePageCompany("view_commissions");
@@ -79,8 +84,9 @@ function NewCheck({ company, setup, goToRules, onDone }) {
   const options = monthOptions(24);
   const [from, setFrom] = useState(options[0]);
   const [to, setTo] = useState(options[0]);
-  const [files, setFiles] = useState({ master: [], daily: [] });
+  const [files, setFiles] = useState({ master: [], daily: [], production: [] });
   const [fileMonths, setFileMonths] = useState({});
+  const [productionMonths, setProductionMonths] = useState({});
   const [chosen, setChosen] = useState({});
   const [review, setReview] = useState(false);
   const [maps, setMaps] = useState({});
@@ -100,14 +106,14 @@ function NewCheck({ company, setup, goToRules, onDone }) {
 
   const changeFrom = (m) => { setFrom(m); if (to < m) setTo(m); setFileMonths({}); };
   const changeTo = (m) => { setTo(m); if (from > m) setFrom(m); setFileMonths({}); };
-  const changeFiles = (k, list) => { setFiles({ ...files, [k]: list }); setMaps({}); if (k === "master") setFileMonths({}); };
+  const changeFiles = (k, list) => { setFiles({ ...files, [k]: list }); setMaps({}); if (k === "master") setFileMonths({}); if (k === "production") setProductionMonths({}); };
 
   const run = async (currentMaps) => {
     const fd = new FormData();
     fd.append("month_from", from);
     fd.append("month_to", to);
     Object.entries(files).forEach(([k, list]) => list.forEach((f) => fd.append(k, f)));
-    fd.append("options", JSON.stringify({ master_months: files.master.map((_, i) => monthOf(i) || null), tariffs, mappings: currentMaps, review }));
+    fd.append("options", JSON.stringify({ master_months: files.master.map((_, i) => monthOf(i) || null), production_months: files.production.map((_, i) => productionMonths[i] || null), tariffs, mappings: currentMaps, review }));
     setBusy(true);
     setError("");
     try {
@@ -147,7 +153,7 @@ function NewCheck({ company, setup, goToRules, onDone }) {
           </Field>
         ))}
         {Object.keys(FILES).map((k) => (
-          <Field key={k} label={k === "master" ? "Rendicontazione (file master)" : "Daily (il nostro file)"} htmlFor={`file-${k}`} hint="Puoi scegliere più file insieme">
+          <Field key={k} label={FILE_LABELS[k][0]} htmlFor={`file-${k}`} hint={FILE_LABELS[k][1]}>
             <input id={`file-${k}`} data-testid={`check-${k}-file`} type="file" multiple accept=".xlsx,.xlsm,.xls,.csv" className="input py-2"
               onChange={(e) => changeFiles(k, Array.from(e.target.files || []))} />
           </Field>
@@ -167,16 +173,26 @@ function NewCheck({ company, setup, goToRules, onDone }) {
             ))}
           </div>
         )}
+        {files.production.map((f, i) => (
+          <Field key={`${f.name}-${i}`} label={`Mese di inserimento · ${f.name}`} htmlFor={`production-month-${i}`}>
+            <select id={`production-month-${i}`} data-testid={`check-production-month-${i}`} className="input w-full max-w-sm" value={productionMonths[i] || ""} onChange={(e) => setProductionMonths({ ...productionMonths, [i]: e.target.value })}>
+              <option value="">Lo dice il file (colonna della data)</option>
+              {options.map((m) => <option key={m} value={m}>{monthLabel(m)}</option>)}
+            </select>
+          </Field>
+        ))}
         <MonthTariffs prefix="check" months={months} tariffs={setup.tariffs} value={tariffs} onChange={setChosen} />
-        {months.length > 1 && <p className="text-sm text-muted">Le soglie si contano mese per mese: ogni attivazione vale nel mese in cui il committente la paga.</p>}
+        <p className="text-sm text-muted">I mesi qui sopra sono quelli del pagamento. Se un contratto è stato inserito in un mese precedente, il sistema usa da solo le gare confermate di quel mese.</p>
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" data-testid="check-review-columns" className="h-4 w-4" checked={review} onChange={(e) => setReview(e.target.checked)} /> Fammi controllare le colonne prima
         </label>
         {drafts > 0 && <Notice tone="orange">Gare lette dal PDF e ancora da confermare: {drafts}. <button type="button" data-testid="check-go-drafts" className="font-semibold underline" onClick={goToRules}>Confermale qui</button></Notice>}
+        {!setup.tariffs.some((t) => t.kind === "base") && <Notice tone="orange">Manca la tabella dei compensi base: il compenso base non verrà controllato. <button type="button" className="font-semibold underline" onClick={goToRules}>Inseriscila qui</button></Notice>}
+        {files.master.length > 0 && !files.production.length && <Notice tone="orange">Senza la Produzione lorda le soglie delle strutture si contano sulle attivazioni pagate e quelle sugli SHP non si calcolano.</Notice>}
         {(without("gare") || without("tables")) && (
           <Notice tone="orange">
             {without("gare") && `Senza gare del committente (${without("gare")}) vedi chi è stato pagato, ma non le differenze di importo. `}
-            {without("tables") && `Senza le nostre tabelle (${without("tables")}) il compenso delle strutture non si calcola. `}
+            {without("tables") && `Senza le nostre gare per le strutture (${without("tables")}) il compenso delle strutture non si calcola. `}
             <button type="button" data-testid="check-go-rules" className="font-semibold underline" onClick={goToRules}>Inseriscile qui</button>
           </Notice>
         )}

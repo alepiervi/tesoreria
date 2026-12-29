@@ -39,14 +39,12 @@ const usable = (tariffs, kind, month) => tariffs
   .filter((t) => t.kind === kind && t.status !== "bozza" && t.valid_from <= month && (!t.valid_to || t.valid_to >= month))
   .sort((a, b) => `${b.valid_from}${b.created_at}`.localeCompare(`${a.valid_from}${a.created_at}`));
 
-/** Per ogni servizio propone la gara (o tabella) più recente valida nel mese. */
+/** Propone tutte le gare valide nel mese; se due hanno lo stesso nome vale la più recente. */
 export function autoTariffs(tariffs, kind, month) {
-  const covered = new Set();
+  const names = new Set();
   return usable(tariffs, kind, month).filter((t) => {
-    const services = t.services?.length ? t.services : ALL;
-    const adds = services.some((s) => !covered.has(s));
-    services.forEach((s) => covered.add(s));
-    return adds;
+    const name = t.name.trim().toLowerCase();
+    return !names.has(name) && names.add(name);
   }).map((t) => t.id);
 }
 
@@ -60,7 +58,7 @@ export function MonthTariffs({ prefix, months, tariffs, value, onChange }) {
     <div className="flex flex-col gap-3">
       {months.map((m) => (
         <div key={m} className="grid gap-4 rounded-lg border border-line p-4 lg:grid-cols-2" data-testid={`${prefix}-tariffs-${m}`}>
-          {[["gare", "committente", "Gare del committente"], ["tables", "strutture", "Nostre tabelle per le strutture"]].map(([k, kind, label]) => (
+          {[["gare", "committente", "Gare del committente"], ["tables", "strutture", "Nostre gare per le strutture"]].map(([k, kind, label]) => (
             <fieldset key={k} className="flex min-w-0 flex-col gap-2 text-sm">
               <legend className="label mb-2">{label} · {monthLabel(m)}</legend>
               {usable(tariffs, kind, m).map((t) => (

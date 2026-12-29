@@ -1,4 +1,5 @@
 """Controllo incrociato tra Rendicontazione e Daily, tabelle delle soglie e gruppi di strutture."""
+import asyncio
 import hashlib
 import logging
 import re
@@ -47,7 +48,9 @@ class TierIn(BaseModel):
 class TariffRowIn(BaseModel):
     offer: str = ""
     service: str | None = None
+    mnp: str | None = None
     base: str = "0"
+    m6: str = "0"
     tiers: list[TierIn] = []
 
 
@@ -58,17 +61,19 @@ class TariffIn(BaseModel):
     valid_to: str | None = None
     services: list[str] = []
     count_by: str = "total"
+    count_what: str = "own"
+    exclude: list[str] = []
     rows: list[TariffRowIn]
     note: str = ""
 
 
 def _tariff_doc(body: TariffIn) -> dict:
-    if body.kind not in {"committente", "strutture"}:
+    if body.kind not in {"committente", "strutture", "base"}:
         raise HTTPException(400, "Tipo di tabella non valido.")
     if not body.name.strip():
         raise HTTPException(400, "Indica un nome.")
     _month(body.valid_from)
-    if body.count_by not in {"total", "service", "row"} or not set(body.services) <= set(cc.SERVICES):
+    if body.count_by not in {"total", "service", "row"} or body.count_what not in {"own", "shp"} or not set(body.services) <= set(cc.SERVICES):
         raise HTTPException(400, "Servizi o conteggio delle soglie non validi.")
     if body.valid_to and _month(body.valid_to) < body.valid_from:
         raise HTTPException(400, "Il mese finale viene prima di quello iniziale.")
@@ -77,25 +82,28 @@ def _tariff_doc(body: TariffIn) -> dict:
         service = r.service or None
         if service and service not in (body.services or cc.SERVICES):
             raise HTTPException(400, "Una riga riguarda un servizio non compreso nella gara.")
-        if (norm(r.offer), service) in seen:
+        if (norm(r.offer), service, r.mnp or None) in seen:
             raise HTTPException(400, f"L'offerta «{r.offer or 'tutte'}» è ripetuta.")
-        seen.add((norm(r.offer), service))
+        seen.add((norm(r.offer), service, r.mnp or None))
         try:
-            base = to_cents(r.base or "0") if body.kind == "committente" else 0
-            tiers = [{"min": t.min, "amount_cents": to_cents(t.amount or "0")} for t in r.tiers]
+            base = to_cents(r.base or "0") if body.kind != "strutture" else 0
+            m6 = to_cents(r.m6 or "0")
+            tiers = [] if body.kind == "base" else [{"min": t.min, "amount_cents": to_cents(t.amount or "0")} for t in r.tiers]
         except ValueError:
             raise HTTPException(400, "Ci sono importi non validi.")
-        if base < 0 or any(t["min"] < 1 or t["amount_cents"] < 0 for t in tiers):
-            raise HTTPException(400, "Le soglie partono da 1 e gli importi non possono essere negativi.")
+        if base < 0 or m6 < 0 or any(t["min"] < 0 or t["amount_cents"] < 0 for t in tiers):
+            raise HTTPException(400, "Le soglie e gli importi non possono essere negativi.")
         if len({t["min"] for t in tiers}) != len(tiers):
             raise HTTPException(400, "La stessa soglia è ripetuta.")
         if body.kind == "strutture" and not tiers:
             raise HTTPException(400, "Ogni riga deve avere almeno una soglia.")
-        rows.append({"offer": r.offer.strip(), "service": service, "base_cents": base, "tiers": sorted(tiers, key=lambda t: t["min"])})
+        rows.append({"offer": r.offer.strip(), "service": service, "mnp": r.mnp if r.mnp in {"si", "no"} else None, "base_cents": base, "m6_cents": m6,
+                      "tiers": sorted(tiers, key=lambda t: t["min"])})
     if not rows:
         raise HTTPException(400, "Aggiungi almeno una riga.")
     return {"kind": body.kind, "name": body.name.strip(), "valid_from": body.valid_from, "valid_to": body.valid_to or None,
-            "services": [s for s in cc.SERVICES if s in body.services], "count_by": body.count_by,
+            "services": [s for s in cc.SERVICES if s in body.services], "count_by": body.count_by, "count_what": body.count_what,
+            "exclude": [w.strip() for w in body.exclude if w.strip()],
             "rows": rows, "note": body.note.strip(), "status": "confermata"}
 
 
@@ -112,10 +120,36 @@ async def setup(company_id: str, user: dict = Depends(get_current_user)):
             "groups": settings.get("structure_groups") or [], "known_structures": sorted(names.values(), key=str.lower)}
 
 
+_reading: set[asyncio.Task] = set()
+
+
+async def _read_letter(letter: dict, data: bytes, user: dict) -> None:
+    db = get_db()
+    try:
+        ai = get_ai()
+        result = await ai.read_document(data, "application/pdf", cc.GARE_PROMPT + letter["name"]) if ai else None
+        drafts = cc.drafts_from_ai(result) if isinstance(result, dict) else []
+        if not drafts:
+            raise RuntimeError("Non ho trovato tabelle con importi nel PDF.")
+        docs = [{"id": new_id(), "company_id": letter["company_id"], "kind": letter["kind"], **d, "status": "bozza", "pdf_name": letter["name"],
+                 "pdf_sha": letter["sha"], "created_at": now_iso()} for d in drafts]
+        await db.commission_tariffs.insert_many([dict(d) for d in docs])
+        await audit.log(user, "soglie_provvigioni", letter["company_id"], f"Lettera di gara letta: {letter['name']}")
+        done = {"status": "letta", "tariffs": [{"id": d["id"], "name": d["name"], "valid_from": d["valid_from"]} for d in docs]}
+    except RuntimeError as e:
+        done = {"status": "errore", "error": f"{e} Riprova o inserisci la gara a mano."}
+    except Exception:
+        log.exception("Lettera di gara non letta")
+        done = {"status": "errore", "error": "La lettura non è riuscita. Riprova o inserisci la gara a mano."}
+    await db.commission_letters.update_one({"id": letter["id"]}, {"$set": done})
+
+
 @router.post("/companies/{company_id}/commission-tariffs/read-pdf")
-async def read_gare_pdf(company_id: str, file: UploadFile = File(...), user: dict = Depends(get_current_user)):
-    """Legge una lettera di gara e la salva «da confermare»: non entra nei controlli finché l'utente non la approva."""
+async def read_gare_pdf(company_id: str, file: UploadFile = File(...), kind: str = Form("committente"), user: dict = Depends(get_current_user)):
+    """Avvia la lettura di una lettera di gara: può durare un minuto, quindi prosegue in background. Le tabelle lette restano «da confermare»."""
     await _company(company_id, user, "manage_commissions")
+    if kind not in {"committente", "strutture"}:
+        raise HTTPException(400, "Tipo di tabella non valido.")
     data = await _read(file)
     if not data.startswith(b"%PDF"):
         raise HTTPException(400, "Il file non è un PDF.")
@@ -123,19 +157,17 @@ async def read_gare_pdf(company_id: str, file: UploadFile = File(...), user: dic
     digest = hashlib.sha256(data).hexdigest()
     if await db.commission_tariffs.find_one({"company_id": company_id, "pdf_sha": digest, "deleted_at": None}, {"_id": 1}):
         raise HTTPException(400, "Questa lettera è già stata caricata.")
-    ai = get_ai()
-    try:
-        result = await ai.read_document(data, "application/pdf", cc.GARE_PROMPT) if ai else None
-    except RuntimeError as e:
-        raise HTTPException(400, f"{e} Puoi inserire le gare a mano.")
-    drafts = cc.drafts_from_ai(result) if isinstance(result, dict) else []
-    if not drafts:
-        raise HTTPException(400, "Non sono riuscito a leggere le soglie dal PDF: inseriscile a mano.")
-    docs = [{"id": new_id(), "company_id": company_id, "kind": "committente", **d, "status": "bozza", "pdf_name": file.filename,
-             "pdf_sha": digest, "created_at": now_iso()} for d in drafts]
-    await db.commission_tariffs.insert_many([dict(d) for d in docs])
-    await audit.log(user, "soglie_provvigioni", company_id, f"Lettera di gara letta: {file.filename}")
-    return docs
+    letter = {"id": new_id(), "company_id": company_id, "kind": kind, "name": file.filename or "lettera.pdf", "sha": digest, "status": "lettura", "at": now_iso()}
+    await db.commission_letters.insert_one(dict(letter))
+    task = asyncio.create_task(_read_letter(letter, data, user))
+    _reading.add(task)
+    task.add_done_callback(_reading.discard)
+    return letter
+
+
+@router.get("/commission-letters/{letter_id}")
+async def get_letter(letter_id: str, user: dict = Depends(get_current_user)):
+    return await _load("commission_letters", letter_id, user, "view_commissions")
 
 
 @router.post("/commission-tariffs/{tariff_id}/confirm")
@@ -143,7 +175,7 @@ async def confirm_tariff(tariff_id: str, user: dict = Depends(get_current_user))
     t = await _load("commission_tariffs", tariff_id, user, "manage_commissions")
     if not t["valid_from"]:
         raise HTTPException(400, "Nella lettera non ho trovato il mese: apri «Controlla e modifica» e indicalo.")
-    keys = [(norm(r["offer"]), r["service"]) for r in t["rows"]]
+    keys = [(norm(r["offer"]), r["service"], r.get("mnp")) for r in t["rows"]]
     if len(set(keys)) != len(keys):
         raise HTTPException(400, "Alcune offerte sono ripetute: apri «Controlla e modifica» e correggile.")
     await get_db().commission_tariffs.update_one({"id": tariff_id}, {"$set": {"status": "confermata"}})
@@ -215,8 +247,10 @@ class MonthTariffs(BaseModel):
 
 
 class CheckOptions(BaseModel):
-    """master_months: mese di ogni Rendicontazione, null se va letto dal file. mappings: {"master-0": {servizio o "": {campo: colonna}}}."""
+    """production_months: mese di inserimento di ogni Produzione lorda, null se è nel file.
+    master_months: mese di ogni Rendicontazione, null se va letto dal file. mappings: {"master-0": {servizio o "": {campo: colonna}}}."""
     master_months: list[str | None] = []
+    production_months: list[str | None] = []
     tariffs: dict[str, MonthTariffs] = {}
     mappings: dict[str, dict[str, dict[str, str | None]]] = {}
     review: bool = False
@@ -246,16 +280,33 @@ async def _tariff(company_id: str, tariff_id: str, kind: str) -> dict:
     return t
 
 
-async def _calculate(company_id: str, raw: list[dict], months: list[str], chosen: dict[str, "MonthTariffs"]) -> tuple[dict, dict]:
+async def _calculate(company_id: str, raw: list[dict], months: list[str], chosen: dict[str, "MonthTariffs"],
+                     production: list[dict] | None) -> tuple[dict, dict]:
+    db = get_db()
+    everything = await db.commission_tariffs.find({"company_id": company_id, "deleted_at": None, "status": {"$ne": "bozza"}}, {"_id": 0}) \
+        .sort([("valid_from", -1), ("created_at", -1)]).to_list(None)
+
+    def valid(kind: str, m: str) -> list[dict]:
+        names = {}
+        for t in everything:
+            if t["kind"] == kind and t["valid_from"] <= m and (not t.get("valid_to") or t["valid_to"] >= m):
+                names.setdefault(norm(t["name"]), t)
+        return list(names.values())
+
     tariffs = {}
     for m in months:
         ids = chosen.get(m) or MonthTariffs()
         tariffs[m] = {"gare": [await _tariff(company_id, i, "committente") for i in dict.fromkeys(ids.gare)],
                       "tables": [await _tariff(company_id, i, "strutture") for i in dict.fromkeys(ids.tables)]}
-    settings = await get_db().commission_settings.find_one({"company_id": company_id}) or {}
+    # contratti inseriti prima del periodo di pagamento: valgono le gare del loro mese
+    for m in {cc.sale_month(x) for x in raw} - {None, *months}:
+        tariffs[m] = {"gare": valid("committente", m), "tables": valid("strutture", m)}
+    for m, t in tariffs.items():
+        t["base"] = next(iter(valid("base", m)), None)
+    settings = await db.commission_settings.find_one({"company_id": company_id}) or {}
     groups = settings.get("structure_groups") or []
-    result = await run_in_threadpool(cc.compute, raw, months, tariffs, groups)
-    return result, {"months": months, "tariffs": tariffs, "has_gara": any(t["gare"] for t in tariffs.values()),
+    result = await run_in_threadpool(cc.compute, raw, months, tariffs, groups, production)
+    return result, {"months": months, "tariffs": tariffs, "has_gara": any(t["gare"] for t in tariffs.values()) or result["has_base"],
                     "has_table": any(t["tables"] for t in tariffs.values()), "groups": groups, "structures": result["structures"],
                     "summary": result["summary"]}
 
@@ -309,21 +360,26 @@ async def _store_masters(company_id: str, files: list[tuple[str, bytes]], places
 
 @router.post("/companies/{company_id}/commission-checks")
 async def create_check(company_id: str, month_from: str = Form(...), month_to: str = Form(...), master: list[UploadFile] = File(...),
-                       daily: list[UploadFile] = File(...), options: str = Form("{}"), user: dict = Depends(get_current_user)):
+                       daily: list[UploadFile] = File(...), production: list[UploadFile] = File([]), options: str = Form("{}"), user: dict = Depends(get_current_user)):
     await _company(company_id, user, "manage_commissions")
     months = _period(month_from, month_to)
     try:
         opt = CheckOptions.model_validate_json(options)
     except ValidationError:
         raise HTTPException(400, "Opzioni del controllo non valide.")
-    files = {"master": await _read_all(master, "Rendicontazione"), "daily": await _read_all(daily, "Daily")}
+    files = {"master": await _read_all(master, "Rendicontazione"), "daily": await _read_all(daily, "Daily"),
+             "production": await _read_all(production, "Produzione lorda")}
+    if len(opt.production_months) != len(production):
+        opt.production_months = [None] * len(production)
+    for m in filter(None, opt.production_months):
+        _month(m)
     if len(opt.master_months) != len(master) or any(m and m not in months for m in opt.master_months):
         raise HTTPException(400, "Indica per ogni Rendicontazione un mese compreso nel periodo.")
     db = get_db()
     settings = await db.commission_settings.find_one({"company_id": company_id}) or {}
-    parsed, used, ignored, places = {"master": [], "daily": []}, {}, [], []
+    parsed, used, ignored, places = {"master": [], "daily": [], "production": []}, {}, [], []
     try:
-        for kind in ("master", "daily"):
+        for kind in ("master", "daily", "production"):
             old = settings.get(f"check_{kind}_mapping")
             used[kind] = settings.get(f"check_{kind}_mappings") or ({"": old} if old else {})
             for i, (name, data) in enumerate(files[kind]):
@@ -332,13 +388,23 @@ async def create_check(company_id: str, month_from: str = Form(...), month_to: s
                 if r.get("needs_mapping"):
                     return {**r, "key": f"{kind}-{i}", "filename": name}
                 for t in r["tables"]:
-                    parsed[kind].append((t["records"], opt.master_months[i] if kind == "master" else i, t["service"]))
+                    if kind == "master":
+                        for rec in t["records"]:
+                            rec["_ref"] = cc.master_ref(i, t["place"]["title"], rec["_row"])
+                    parsed[kind].append((t["records"], opt.master_months[i] if kind == "master" else opt.production_months[i] if kind == "production" else i, t["service"]))
                     used[kind] = {**used[kind], t["service"] or "": t["mapping"]}
                 ignored += [f"{name}: {s}" for s in r["ignored"]]
                 if kind == "master":
                     places.append([t["place"] for t in r["tables"]])
     except CommissionError as e:
         raise HTTPException(400, str(e))
+    lorda = None
+    if production:
+        lorda, no_month = await run_in_threadpool(cc.read_production, parsed["production"], months)
+        if no_month:
+            raise HTTPException(400, f"Nella Produzione lorda {no_month} righe non hanno un mese di inserimento leggibile: scegli il mese accanto al file.")
+        if not lorda:
+            raise HTTPException(400, "Nella Produzione lorda non ho trovato strutture: controlla le colonne scelte.")
     raw, stats = await run_in_threadpool(cc.merge, parsed["master"], parsed["daily"], months)
     stats["ignored_sheets"] = ignored
     for key, what in (("unreadable", "importi non leggibili"), ("unreadable_months", "righe senza un mese di pagamento leggibile")):
@@ -349,11 +415,12 @@ async def create_check(company_id: str, month_from: str = Form(...), month_to: s
         raise HTTPException(400, "Nella Rendicontazione non ci sono pagamenti nei mesi scelti.")
     if not any(r["payments"] for r in raw) or not any(r["daily_count"] for r in raw):
         raise HTTPException(400, "In uno dei file non ci sono codici cliente validi: controlla le colonne scelte.")
-    result, computed = await _calculate(company_id, raw, months, opt.tariffs)
+    result, computed = await _calculate(company_id, raw, months, opt.tariffs, lorda)
     await db.commission_settings.update_one({"company_id": company_id}, {"$set": {
-        "company_id": company_id, "check_master_mappings": used["master"], "check_daily_mappings": used["daily"]}}, upsert=True)
+        "company_id": company_id, "check_master_mappings": used["master"], "check_daily_mappings": used["daily"], "check_production_mappings": used["production"]}}, upsert=True)
     doc = {"id": new_id(), "company_id": company_id, "month": months[-1], "master_file": ", ".join(n for n, _ in files["master"]),
-           "daily_file": ", ".join(n for n, _ in files["daily"]), "stats": stats, **computed, "at": now_iso(),
+           "daily_file": ", ".join(n for n, _ in files["daily"]), "stats": stats, **computed,
+           "production_file": ", ".join(n for n, _ in files["production"]), "production_rows": lorda, "at": now_iso(),
            "by_name": user.get("name") or user["email"]}
     doc["master_files"] = await _store_masters(company_id, files["master"], places)
     doc["version"] = await _save_rows(doc["id"], company_id, result["rows"])
@@ -376,7 +443,7 @@ async def get_check(check_id: str, user: dict = Depends(get_current_user)):
 
 
 FILTERS = {"pagate": {"status": "pagata"}, "differenze": {"different": True}, "non_pagate": {"status": "non_pagata"},
-           "solo_master": {"status": "solo_master"}, "verificare": {"issues": {"$ne": []}}, "tutte": {}}
+           "solo_master": {"status": "solo_master"}, "m6": {"status": "m6"}, "verificare": {"issues": {"$ne": []}}, "tutte": {}}
 
 
 @router.get("/commission-checks/{check_id}/rows")
@@ -410,7 +477,7 @@ class RecalcIn(BaseModel):
 async def recalculate(check_id: str, body: RecalcIn, user: dict = Depends(get_current_user)):
     c = await _load_check(check_id, user, "manage_commissions")
     db = get_db()
-    result, computed = await _calculate(c["company_id"], await _all_rows(c), c["months"], body.tariffs)
+    result, computed = await _calculate(c["company_id"], await _all_rows(c), c["months"], body.tariffs, c.get("production_rows"))
     version = await _save_rows(check_id, c["company_id"], result["rows"])
     await db.commission_checks.update_one({"id": check_id}, {"$set": {**computed, "version": version}})
     await db.commission_check_rows.delete_many({"check_id": check_id, "version": {"$ne": version}})
@@ -451,7 +518,7 @@ async def export(check_id: str, what: str = "strutture", structure: str | None =
         mine = [r for r in rows if norm(r["structure"]) == structure]
         name, data = f"{cc.slug(s['name'])}_{cc.period_key(c)}.xlsx", await run_in_threadpool(cc.structure_xlsx, c, s, mine)
     else:
-        if not any(s["paid"] for s in c["structures"]):
+        if not any(s["paid"] or s.get("m6") for s in c["structures"]):
             raise HTTPException(400, "Nessuna struttura ha attivazioni pagate.")
         mime = "application/zip"
         name, data = f"strutture_{cc.period_key(c)}.zip", await run_in_threadpool(cc.structures_zip, c, rows)

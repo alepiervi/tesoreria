@@ -54,7 +54,7 @@ def setup(client, h):
     base = f"/api/companies/{cid}"
     gara = client.post(f"{base}/commission-tariffs", headers=h, json={
         "kind": "committente", "name": "Gara", "valid_from": "2026-11", "rows": [
-            {"offer": "Fibra", "base": "50", "tiers": [{"min": 1, "amount": "5"}, {"min": 4, "amount": "20,50"}, {"min": 5, "amount": "99"}]}]}).json()
+            {"offer": "Fibra", "base": "50", "tiers": [{"min": 1, "amount": "5"}, {"min": 4, "amount": "20,50"}, {"min": 6, "amount": "99"}]}]}).json()
     table = client.post(f"{base}/commission-tariffs", headers=h, json={
         "kind": "strutture", "name": "Nostra", "valid_from": "2026-11", "rows": [
             {"tiers": [{"min": 1, "amount": "10"}, {"min": 2, "amount": "15"}, {"min": 3, "amount": "30"}]}]}).json()
@@ -134,9 +134,11 @@ def test_separate_amount_columns_and_conflicts():
 
 
 def test_draft_from_ai_ignores_bad_values():
-    d = cc.drafts_from_ai({"gare": [{"servizi": ["L", "X"], "nome": "G", "dal": "2026-11", "al": "boh", "righe": [
-        {"offerta": "Fibra", "base": 50, "soglie": [{"da": 20, "importo": 12.5}, {"da": None, "importo": 3}]}]}]})[0]
+    d = cc.drafts_from_ai({"dal": "2026-11", "al": "boh", "tabelle": [{"servizi": ["L", "X"], "nome": "G", "soglie": [20, None], "righe": [
+        {"offerta": "Fibra", "importi": [12.5, 3], "mnp": "forse"}]}]})[0]
     assert d["valid_to"] == "2026-11" and d["services"] == ["L"] and d["rows"][0]["tiers"] == [{"min": 20, "amount_cents": 1250}]
+    assert d["rows"][0]["mnp"] is None and "ATTENZIONE" not in d["note"]
+    assert "ATTENZIONE" in cc.drafts_from_ai({"tabelle": [{"soglie": [1, 2], "righe": [{"offerta": "x", "importi": [5]}]}]})[0]["note"]
 
 
 HEAD = ["Codice cliente", "Tipo compenso", "Importo", "Mese pagamento"]
@@ -244,7 +246,7 @@ def test_more_gare_with_service_sheets(client, owner):
     tel = tariff(client, owner, base, "committente", "Fastweb Telefonia", ["F", "M"], [
         {"service": "F", "base": "50", "tiers": [{"min": 3, "amount": "9"}]}, {"service": "M", "base": "5", "tiers": [{"min": 2, "amount": "9"}]}], count_by="service")
     ene = tariff(client, owner, base, "committente", "Fastweb Energia", ["L", "G"], [
-        {"service": "L", "base": "30", "tiers": [{"min": 4, "amount": "2"}]}, {"service": "G", "base": "20", "tiers": [{"min": 5, "amount": "9"}]}])
+        {"service": "L", "base": "30", "tiers": [{"min": 4, "amount": "2"}]}, {"service": "G", "base": "20", "tiers": [{"min": 6, "amount": "9"}]}])
     t_tel = tariff(client, owner, base, "strutture", "Tel", ["F", "M"], [{"tiers": [{"min": 1, "amount": "10"}, {"min": 3, "amount": "12"}]}])
     t_ene = tariff(client, owner, base, "strutture", "Ene", ["L", "G"], [{"tiers": [{"min": 1, "amount": "4"}, {"min": 4, "amount": "7"}]}])
     # il Daily non ha fogli: il servizio viene dalla Rendicontazione; il codice 2 è pagato sia in Fisso sia in Luce
@@ -284,19 +286,29 @@ def test_letters_are_drafts_until_confirmed(client, owner, monkeypatch):
     class FakeAI:
         async def read_document(self, data, mime, prompt):
             month = None if b"senza" in data else "2026-11"
-            return {"gare": [{"nome": "Fastweb Energia", "dal": month, "al": None, "servizi": ["L", "G"], "conteggio": "totale",
-                              "righe": [{"offerta": "", "servizio": None, "base": 30, "soglie": [{"da": 10, "importo": 5}]}]}]}
+            return {"dal": month, "al": None, "tabelle": [{"nome": "Fastweb Energia", "servizi": ["L", "G"], "soglie": [10],
+                                                              "righe": [{"offerta": "", "servizio": None, "importi": [5]}]}]}
     monkeypatch.setattr(router, "get_ai", lambda: FakeAI())
     base = f"/api/companies/{beta(client, owner)}"
     send = lambda data: client.post(f"{base}/commission-tariffs/read-pdf", headers=owner, files={"file": ("g.pdf", data)})  # noqa: E731
-    d = send(b"%PDF uno").json()[0]
+
+    def read(data):
+        letter = send(data).json()
+        for _ in range(50):
+            got = client.get(f"/api/commission-letters/{letter['id']}", headers=owner).json()
+            if got["status"] != "lettura":
+                break
+        assert got["status"] == "letta", got
+        setup = client.get(f"{base}/commission-check-setup", headers=owner).json()
+        return next(t for t in setup["tariffs"] if t["id"] == got["tariffs"][0]["id"])
+    d = read(b"%PDF uno")
     assert d["status"] == "bozza" and d["valid_to"] == "2026-11"
     assert send(b"%PDF uno").status_code == 400
     use = {"2026-11": {"gare": [d["id"]], "tables": []}}
     assert run(client, owner, base, tariffs=use).status_code == 400
     assert client.post(f"/api/commission-tariffs/{d['id']}/confirm", headers=owner).status_code == 200
     assert run(client, owner, base, tariffs=use).status_code == 200
-    nomonth = send(b"%PDF senza mese").json()[0]
+    nomonth = read(b"%PDF senza mese")
     assert client.post(f"/api/commission-tariffs/{nomonth['id']}/confirm", headers=owner).status_code == 400
 
 
@@ -352,3 +364,109 @@ def test_check_survives_storage_failure(client, owner, monkeypatch):
     c = run(client, owner, base).json()
     assert c["summary"]["paid"] == 3 and c["master_files"] == []
     assert client.get(f"/api/commission-checks/{c['id']}/export", headers=owner, params={"what": "rendicontazione"}).status_code == 400
+
+
+def split(paid, daily):
+    """paid: (tipo, importo, offerta[, servizio]); daily: (struttura, offerta[, servizio])"""
+    m = [([{"codice_cliente": 1, "tipo": p[0], "importo": p[1], "offerta": p[2], "_ref": str(i)}], "2026-11", (p + (None,))[3]) for i, p in enumerate(paid)]
+    d = [([{"codice_cliente": 1, "struttura": x[0], "offerta": x[1]}], 0, (x + (None,))[2]) for x in daily]
+    raw, _ = cc.merge(m, d, ["2026-11"])
+    return [("/".join(r["structures"]), r["service"], r["base"] + r["objective"] + r["other"], "".join(r["master_refs"]), bool(r["notes"])) for r in raw]
+
+
+def test_rows_split_between_structures():
+    B, O = "Base", "Obiettivo"
+    two = [("Alfa", "Fibra"), ("Beta", "Mobile")]
+    # per offerta, anche se l'ordine è diverso
+    assert split([(B, 5, "Mobile"), (O, 1, "Mobile"), (B, 50, "Fibra")], two) == [("Beta", None, 600, "01", False), ("Alfa", None, 5000, "2", False)]
+    # per servizio: con i fogli nel Daily o dal nome dell'offerta
+    assert split([(B, 30, "", "L"), (B, 50, "", "F")], [("Alfa", "", "F"), ("Beta", "", "L")]) == [("Beta", "L", 3000, "0", False), ("Alfa", "F", 5000, "1", False)]
+    assert split([(B, 30, "", "L"), (B, 50, "", "F")], [("Alfa", "Fibra"), ("Beta", "Luce")]) == [("Beta", "L", 3000, "0", False), ("Alfa", "F", 5000, "1", False)]
+    # stessa offerta: si va in ordine, base e obiettivo restano insieme
+    same = [("Alfa", "Fibra"), ("Beta", "Fibra")]
+    assert split([(B, 50, "Fibra"), (B, 51, "Fibra"), (O, 9, "Fibra"), (O, 8, "Fibra")], same) == [("Alfa", None, 5900, "02", True), ("Beta", None, 5900, "13", True)]
+    # una sola attivazione pagata: da verificare, nessuna struttura la riceve
+    assert split([(B, 50, "Fibra"), (O, 9, "Fibra")], same) == [("Alfa/Beta", None, 5900, "01", True)]
+    # con uno storno resta una sola attivazione pagata
+    assert split([(B, 50, "Fibra"), (B, 50, "Fibra"), (B, -50, "Fibra")], same) == [("Alfa/Beta", None, 5000, "021", True)]
+    # una riconosciuta dall'offerta, l'altra struttura non è pagata
+    assert split([(B, 50, "Fibra")], two) == [("Alfa", None, 5000, "0", False), ("Beta", None, 0, "", False)]
+
+
+def test_same_structure_counts_by_offer():
+    B, O = "Base", "Obiettivo"
+    assert split([(B, 50, "Fibra"), (O, 9, "Fibra"), (B, 5, "Mobile")], [("Alfa", "Fibra"), ("Alfa", "Mobile")]) == [
+        ("Alfa", None, 5900, "01", False), ("Alfa", None, 500, "2", False)]
+    assert split([(B, 50, "Fibra"), (B, 50, "Fibra")], [("Alfa", "Fibra")]) == [("Alfa", None, 10000, "01", True)]
+    assert split([(B, 50, "Fibra"), (O, 9, "Gara novembre")], [("Alfa", "Fibra")]) == [("Alfa", None, 5900, "01", False)]
+    assert split([(B, 50, "Fibra")], [("Alfa", "Fibra"), ("Alfa", "Mobile")]) == [("Alfa", None, 5000, "0", False), ("Alfa", None, 0, "", False)]
+
+
+def test_split_reaches_files_and_thresholds(client, owner):
+    base, gara, table = setup(client, owner)
+    master = xlsx(HEAD[:3] + ["Offerta"], [1, "Base", 50, "Fibra"], [1, "Obiettivo", 5, "Fibra"], [1, "Base", 50, "Fibra"], [1, "Obiettivo", 5, "Fibra"], [2, "Base", 50, "Fibra"])
+    daily = xlsx(["Customer no", "Struttura", "Offerta"], [1, "Alfa", "Fibra"], [1, "Beta", "Fibra"], [2, "Alfa", "Fibra"])
+    c = run(client, owner, base, masters=[master], dailies=[daily], tariffs=both(gara, table, "2026-11")).json()
+    assert {s["name"]: (s["paid"], s["production"], s["payout_cents"]) for s in c["structures"]} == {"Alfa": (2, 2, 3000), "Beta": (1, 1, 1000)}
+    ws = unified(client, owner, c).active
+    assert [ws.cell(i, 5).value for i in range(2, 7)] == ["Alfa", "Alfa", "Beta", "Beta", "Alfa"]
+    again = client.post(f"/api/commission-checks/{c['id']}/recalculate", headers=owner, json={"tariffs": both(gara, table, "2026-11")}).json()
+    assert again["summary"] == c["summary"]
+    assert [ws.cell(i, 5).value for ws in [unified(client, owner, again).active] for i in range(2, 7)] == ["Alfa", "Alfa", "Beta", "Beta", "Alfa"]
+
+
+def test_real_letters_rules(client, owner):
+    """Gara Fastweb sugli inseriti nel Daily, GARA_TLS sugli SHP della Produzione lorda, base da tabella, M+6 separata."""
+    base = f"/api/companies/{beta(client, owner)}"
+    def add(kind, name, services, rows, month="2026-10", **more):  # noqa: E306
+        r = client.post(f"{base}/commission-tariffs", headers=owner, json={"kind": kind, "name": name, "valid_from": month, "services": services, "rows": rows, **more})
+        assert r.status_code == 200, r.text
+    t = lambda *a: [{"min": m, "amount": str(v)} for m, v in a]  # noqa: E731
+    add("base", "Compensi base", [], [{"offer": "Casa START", "base": "100"}, {"offer": "Casa START + Booster", "base": "110"}, {"offer": "Mobile Pro", "base": "20"}, {"offer": "Luce Fix", "base": "30"}], "2026-01")
+    add("committente", "Fisso", ["F"], [{"offer": "Casa START", "tiers": t((2, 13), (3, 33))}, {"offer": "Casa START + Booster", "tiers": t((2, 28), (3, 48))}])
+    add("committente", "Mobile", ["M"], [{"offer": "Mobile Pro", "mnp": "si", "tiers": t((1, 55))}, {"offer": "Mobile Pro", "mnp": "no", "tiers": t((1, 45))}])
+    add("committente", "Energia", ["L", "G"], [{"offer": "Luce Fix", "m6": "60", "tiers": t((1, 10))}], exclude=["Placet"])
+    add("strutture", "TLS", ["F"], [{"offer": "Fastweb START", "tiers": t((0, 90), (1, 95), (5, 100))}, {"offer": "Fastweb START+Booster", "tiers": t((0, 110), (1, 115), (5, 120))}], count_what="shp")
+    add("strutture", "TLS mobile e luce", ["M", "L"], [{"offer": "Mobile Pro", "tiers": t((0, 75))}, {"offer": "Fix", "m6": "40", "tiers": t((0, 70))}])
+    h = ["Codice cliente", "Tipo compenso", "Importo"]
+    master = book(F_1=[h, [1, "Compenso base", 100], [1, "Compenso ad obiettivo", 33], [2, "Compenso base", 110], [2, "Compenso ad obiettivo", 28]],
+                  M_1=[h, [5, "Compenso base", 20], [5, "Compenso ad obiettivo", 45], [6, "Compenso base", 20], [6, "Compenso ad obiettivo", 55]],
+                  L_1=[h, [7, "Quota M+6", 60], [8, "Compenso base", 30], [9, "Quota M+6", 60]])
+    dh = ["Customer no", "Struttura", "Offerta", "Data inserimento", "Stato", "MNP"]
+    daily = book(F_1=[dh, [1, "Alfa", "Fastweb Casa Start", "02/10/2026", "Attivo", None], [2, "Beta", "Casa Start con Booster", "03/10/2026", "Attivo", None],
+                      [3, "Beta", "Casa Start", "04/10/2026", "Attivo", None], [4, "Beta", "Casa Start", "05/10/2026", "KO", None]],
+                 M_1=[dh, [5, "Alfa", "Mobile Pro", "02/10/2026", "Attivo", "NO"], [6, "Alfa", "Mobile Pro", "02/10/2026", "Attivo", None]],
+                 L_1=[dh, [7, "Alfa", "Luce Fix", "02/10/2026", "Attivo", None], [8, "Alfa", "Luce Placet", "02/10/2026", "Attivo", None]])
+    lorda = xlsx(["Struttura", "Segmento", "Data inserimento"], *[["Alfa", "SHP", "10/10/2026"]] * 5, ["Alfa", "RES", "10/10/2026"], ["Alfa", "SHP", "10/09/2026"], ["Beta", "RES", "10/10/2026"])
+
+    def go(*production, **options):
+        return client.post(f"{base}/commission-checks", headers=owner, data={"month_from": "2026-12", "month_to": "2026-12", "options": json.dumps({"master_months": ["2026-12"], **options})},
+                           files=[("master", ("m.xlsx", master)), ("daily", ("d.xlsx", daily)), *(("production", ("p.xlsx", p)) for p in production)])
+    r = go(lorda)
+    assert r.status_code == 200 and "summary" in r.json(), r.text
+    c = r.json()
+    rows = {x["code"]: x for x in client.get(f"/api/commission-checks/{c['id']}/rows", headers=owner).json()["items"]}
+    # 3 contratti validi inseriti a ottobre (uno non ancora pagato, il KO non conta): soglia da 3
+    assert (rows["1"]["expected_base"], rows["1"]["expected_objective"], rows["1"]["diff_cents"]) == (10000, 3300, 0)
+    assert (rows["2"]["expected_base"], rows["2"]["expected_objective"], rows["2"]["diff_cents"]) == (11000, 4800, -2000)
+    assert rows["5"]["diff_cents"] == 0 and rows["6"]["expected_objective"] is None and "MNP" in " ".join(rows["6"]["issues"])
+    assert rows["7"]["status"] == "m6" and (rows["7"]["diff_cents"], rows["7"]["payout_cents"]) == (0, 4000)
+    assert rows["9"]["status"] == "m6" and not rows["9"]["structure"] and rows["9"]["issues"]
+    assert rows["8"]["expected_objective"] == 0
+    # Alfa ha 5 SHP a ottobre, Beta nessuno: prima riga della tabella
+    assert (rows["1"]["payout_cents"], rows["2"]["payout_cents"]) == (10000, 11000)
+    assert c["summary"]["m6"] == 2 and c["summary"]["paid"] == 5
+    url = f"/api/commission-checks/{c['id']}"
+    again = client.post(f"{url}/recalculate", headers=owner, json={}).json()
+    assert again["summary"] == c["summary"]
+    for params in ({}, {"what": "differenze"}, {"what": "rendicontazione"}, {"structure": "alfa"}):
+        assert client.get(f"{url}/export", headers=owner, params=params).status_code == 200
+    # senza Produzione lorda gli SHP non si possono contare
+    c2 = go().json()
+    assert next(s for s in c2["structures"] if s["name"] == "Beta")["without_amount"] == 1
+    # totali già pronti, mese scelto a mano
+    totals = xlsx(["Struttura", "SHP", "Totale"], ["Alfa", 1, 40], ["Beta", 7, 30], ["Totale", 8, 70])
+    assert go(totals).status_code == 400
+    c3 = go(totals, production_months=["2026-10"]).json()
+    rows = {x["code"]: x for x in client.get(f"/api/commission-checks/{c3['id']}/rows", headers=owner).json()["items"]}
+    assert (rows["1"]["payout_cents"], rows["2"]["payout_cents"]) == (9500, 12000)

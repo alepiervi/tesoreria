@@ -4,9 +4,9 @@ import { api, blobErrorMessage, downloadFile, errorMessage } from "../../lib/api
 import { eur } from "../../lib/format";
 import { MonthTariffs, SERVICES, monthLabel, periodLabel } from "./shared";
 
-const STATE = { pagata: ["Pagata", "blue"], non_pagata: ["Non pagata", "orange"], non_attesa: ["Non attiva nel Daily", "gray"], solo_master: ["Solo in Rendicontazione", "dark"] };
+const STATE = { pagata: ["Pagata", "blue"], non_pagata: ["Non pagata", "orange"], non_attesa: ["Non attiva nel Daily", "gray"], solo_master: ["Solo in Rendicontazione", "dark"], m6: ["Quota M+6", "blue"] };
 const VIEWS = [["differenze", "Differenze di importo", "different"], ["non_pagate", "Non pagate", "unpaid"], ["solo_master", "Solo in Rendicontazione", "only_master"],
-  ["verificare", "Da verificare", "to_verify"], ["pagate", "Pagate", "paid"], ["tutte", "Tutte", null]];
+  ["verificare", "Da verificare", "to_verify"], ["pagate", "Pagate", "paid"], ["m6", "Quote M+6", "m6"], ["tutte", "Tutte", null]];
 const money = (v) => (v === null || v === undefined ? "—" : eur(v));
 
 export default function CheckResult({ check, tariffs, canEdit, onChange, onDeleted }) {
@@ -34,19 +34,20 @@ export default function CheckResult({ check, tariffs, canEdit, onChange, onDelet
       <div className="grid grid-cols-[repeat(auto-fit,minmax(180px,1fr))] gap-4" data-testid="check-summary">
         <Stat label="Attivazioni pagate" value={String(s.paid)} sub={`Rendicontazione: ${eur(s.paid_cents)}`} />
         <Stat label="Non pagate" value={String(s.unpaid)} tone={s.unpaid ? "warn" : undefined} sub={check.has_gara ? `Mancano ${eur(s.missing_cents)}` : "Nel Daily, senza pagamento"} />
-        <Stat label="Pagate con differenze" value={check.has_gara ? String(s.different) : "—"} tone={s.different ? "warn" : undefined} sub={check.has_gara ? `Saldo ${eur(s.diff_cents)} rispetto alle gare` : "Nessuna gara scelta"} />
+        <Stat label="Pagate con differenze" value={check.has_gara ? String(s.different) : "—"} tone={s.different ? "warn" : undefined} sub={check.has_gara ? `Saldo ${eur(s.diff_cents)} rispetto al previsto` : "Nessuna gara scelta"} />
         <Stat label="Da dare alle strutture" value={money(s.payout_cents)} sub={check.has_table ? periodLabel(check) : "Nessuna tabella scelta"} />
       </div>
       {s.no_structure > 0 && <Notice tone="orange">{s.no_structure} attivazioni pagate non hanno una struttura certa: non entrano in nessun file. Le trovi in «Da verificare».</Notice>}
       {check.stats.master_skipped + check.stats.daily_skipped > 0 && (
         <Notice>Righe senza codice cliente, non considerate: {check.stats.master_skipped} nella Rendicontazione, {check.stats.daily_skipped} nel Daily.</Notice>
       )}
+      {s.no_sale_date > 0 && <Notice>{s.no_sale_date} righe del Daily non hanno la data di inserimento: per scegliere gara e soglia ho usato la data di attivazione o il mese di pagamento.</Notice>}
       {check.stats.outside > 0 && <Notice>{check.stats.outside} righe della Rendicontazione sono di mesi fuori dal periodo scelto e non sono state considerate.</Notice>}
       {check.stats.ignored_sheets?.length > 0 && <Notice>Fogli non letti perché non sono F_1, M_1, L_1 o G_1: {check.stats.ignored_sheets.join("; ")}.</Notice>}
       <MasterFile check={check} onDownload={download} />
       <Structures check={check} onDownload={download} onOpen={setStructure} />
       <Rows check={check} structure={structure} setStructure={setStructure} />
-      <Card title="Altre azioni" subtitle={`${periodLabel(check)} · ${check.master_file} e ${check.daily_file} · produzione totale pagata: ${s.production}`}>
+      <Card title="Altre azioni" subtitle={`${periodLabel(check)} · ${[check.master_file, check.daily_file, check.production_file].filter(Boolean).join(", ")} · produzione totale pagata: ${s.production}`}>
         <div className="flex flex-wrap items-end gap-3">
           <Button variant="secondary" data-testid="check-export-report" onClick={() => download({ what: "differenze" })}>Scarica il rapporto differenze</Button>
           {canEdit && <Button variant="danger" data-testid="check-delete" onClick={remove}>Elimina controllo</Button>}
@@ -104,7 +105,7 @@ function MasterFile({ check, onDownload }) {
 function Structures({ check, onDownload, onOpen }) {
   return (
     <Card padded={false} title="Strutture" subtitle="Ogni file contiene solo le attivazioni pagate e il compenso della struttura, mai gli importi del committente"
-      actions={<Button data-testid="check-export-all" disabled={!check.structures.some((x) => x.paid)} onClick={() => onDownload({})}>Scarica tutti i file (ZIP)</Button>}>
+      actions={<Button data-testid="check-export-all" disabled={!check.structures.some((x) => x.paid || x.m6)} onClick={() => onDownload({})}>Scarica tutti i file (ZIP)</Button>}>
       <div className="overflow-x-auto">
         <table className="w-full min-w-[860px] text-sm">
           <thead><tr className="table-head text-left">
@@ -116,13 +117,13 @@ function Structures({ check, onDownload, onOpen }) {
               <tr key={s.key} className="border-b border-soft" data-testid={`check-structure-${s.key.replace(/\s/g, "-")}`}>
                 <td className="px-5 py-2.5"><button type="button" className="text-left font-semibold hover:underline" onClick={() => onOpen(s.key)}>{s.name}</button>
                   {" "}{s.group && <Badge tone="blue" className="ml-2">{s.group}</Badge>}
-                  {s.without_amount > 0 && <span className="block text-xs text-warn-text">{s.without_amount} attivazioni senza compenso (soglia o offerta)</span>}</td>
+                  {s.without_amount > 0 && <span className="block text-xs text-warn-text">{s.without_amount} attivazioni senza compenso: il motivo è in «Da verificare»</span>}</td>
                 <td className="num py-2.5 pr-3 text-right">{s.paid}</td><td className="num py-2.5 pr-3 text-right">{s.unpaid}</td>
-                <td className="num py-2.5 pr-3 text-right">{check.has_gara ? s.different : "—"}</td><td className="num py-2.5 pr-3 text-right">{check.months.length > 1 || s.parts.length > 1 ? s.parts.map((m) => (
-                  <span key={`${m.month}-${m.label}`} className="block whitespace-nowrap text-xs">{[m.label, check.months.length > 1 && monthLabel(m.month)].filter(Boolean).join(" · ") || "Senza tabella"}: <b>{m.production}</b>{m.payout_cents !== null && ` · ${eur(m.payout_cents)}`}</span>
+                <td className="num py-2.5 pr-3 text-right">{check.has_gara ? s.different : "—"}</td><td className="num py-2.5 pr-3 text-right">{check.production_file || check.months.length > 1 || s.parts.length > 1 ? s.parts.map((m) => (
+                  <span key={`${m.month}-${m.label}`} className="block whitespace-nowrap text-xs">{[m.label, (check.production_file || check.months.length > 1) && monthLabel(m.month)].filter(Boolean).join(" · ") || "Senza tabella"}: <b>{m.production}</b>{m.payout_cents !== null && ` · ${eur(m.payout_cents)}`}</span>
                 )) : s.production}</td>
                 <td className="num py-2.5 pr-3 text-right font-semibold">{money(s.payout_cents)}</td>
-                <td className="py-2.5 pr-5 text-right"><Button variant="secondary" className="min-h-[36px]" disabled={!s.paid} onClick={() => onDownload({ structure: s.key })}>Excel</Button></td>
+                <td className="py-2.5 pr-5 text-right"><Button variant="secondary" className="min-h-[36px]" disabled={!s.paid && !s.m6} onClick={() => onDownload({ structure: s.key })}>Excel</Button></td>
               </tr>
             ))}
           </tbody>
@@ -153,7 +154,7 @@ function Rows({ check, structure, setStructure }) {
       <div className="flex flex-wrap items-end gap-3 px-5">
         <Field label="Mostra" htmlFor="cr-view">
           <select id="cr-view" data-testid="check-view-select" className="input" value={view} onChange={(e) => { setView(e.target.value); setLimit(100); }}>
-            {VIEWS.map(([k, label, n]) => <option key={k} value={k}>{label}{n ? ` (${check.summary[n]})` : ""}</option>)}
+            {VIEWS.map(([k, label, n]) => <option key={k} value={k}>{label}{n ? ` (${check.summary[n] ?? 0})` : ""}</option>)}
           </select>
         </Field>
         <Field label="Struttura" htmlFor="cr-structure">
@@ -189,9 +190,9 @@ function Rows({ check, structure, setStructure }) {
             </tr></thead>
             <tbody>
               {data.items.map((r) => (
-                <tr key={`${r.code}-${r.service}`} className="border-b border-soft align-top">
+                <tr key={r.n} className="border-b border-soft align-top">
                   <td className="px-5 py-3"><b>{r.name || r.customer_no}</b><span className="block text-xs text-muted">{r.customer_no}</span></td>
-                  <td className="py-3 pr-3">{r.structure || r.structures.join(", ") || "—"}<span className="block text-xs text-muted">{[SERVICES[r.service], r.offer, r.gara].filter(Boolean).join(" · ")}</span></td>
+                  <td className="py-3 pr-3">{r.structure || r.structures.join(", ") || "—"}<span className="block text-xs text-muted">{[SERVICES[r.service], r.offer, r.gara, r.sale_month && `inserita ${monthLabel(r.sale_month)}`].filter(Boolean).join(" · ")}</span></td>
                   <td className="py-3 pr-3"><Badge tone={STATE[r.status][1]}>{STATE[r.status][0]}</Badge>
                     {check.months.length > 1 && r.pay_month && <span className="mt-1 block text-xs text-muted">pagata in {monthLabel(r.pay_month)}</span>}
                     {r.issues.map((i) => <span key={i} className="mt-1 block max-w-[300px] text-xs text-warn-text">{i}</span>)}</td>
